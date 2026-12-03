@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -36,7 +39,7 @@ def _init_repo(root: Path, *, remote_url: str = "git@github.com:Isaac-ingrid/dem
         _git(root, "remote", "add", "origin", remote_url)
 
 
-class GitPreflightTests(unittest.TestCase):
+class GitPreflightV11Tests(unittest.TestCase):
     def test_clean_low_risk_github_repo_is_auto_ship_eligible(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -54,43 +57,25 @@ class GitPreflightTests(unittest.TestCase):
 
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["remote"]["platform"], "github")
+            self.assertEqual(report["remote"]["host_qualified_repo"], "github.com/Isaac-ingrid/demo-repo")
             self.assertTrue(report["profile"]["has_ci_workflows"])
             self.assertEqual(report["risk"]["ship_recommendation"], "AUTO_SHIP_ELIGIBLE")
             self.assertFalse(report["risk"]["recommend_code_review"])
 
-    def test_multi_platform_remote_detection_and_pr_urls(self) -> None:
-        cases = [
-            (
-                "git@github.com:Isaac-ingrid/otto-git.git",
-                "github",
-                "Isaac-ingrid/otto-git",
-                "https://github.com/Isaac-ingrid/otto-git/compare/main...feat%2Fnew?expand=1",
-            ),
-            (
-                "https://gitlab.corp.internal/team/service.git",
-                "gitlab",
-                "team/service",
-                "https://gitlab.corp.internal/team/service/-/merge_requests/new?merge_request[source_branch]=feat%2Fnew&merge_request[target_branch]=main",
-            ),
-            (
-                "git@gitee.com:otto/demo.git",
-                "gitee",
-                "otto/demo",
-                "https://gitee.com/otto/demo/pull/new/feat%2Fnew...main",
-            ),
-            (
-                "https://git.internal.local/org/app.git",
-                "generic",
-                "org/app",
-                "https://git.internal.local/org/app",
-            ),
-        ]
-        for url, expected_platform, expected_path, expected_pr_url in cases:
-            info = gp.parse_remote_url(url)
-            self.assertEqual(info["platform"], expected_platform)
-            self.assertEqual(info["repo_path"], expected_path)
-            self.assertEqual(gp.build_pr_create_url(info, "main", "feat/new"), expected_pr_url)
+    def test_multi_platform_credential_sanitization_and_capability_separation(self) -> None:
+        # Sanitize embedded credentials in HTTPS URL
+        info_cred = gp.parse_remote_url("https://alice:ghp_secret123@github.corp.internal/team/app.git")
+        self.assertEqual(info_cred["platform"], "github")
+        self.assertEqual(info_cred["host_qualified_repo"], "github.corp.internal/team/app")
+        self.assertNotIn("ghp_secret123", info_cred["sanitized_url"])
+        self.assertIn("***@", info_cred["sanitized_url"])
 
+        # Generic host must NOT fabricate a PR create URL pointing to homepage
+        info_gen = gp.parse_remote_url("https://git.internal.local/org/app.git")
+        self.assertEqual(info_gen["platform"], "generic")
+        self.assertEqual(gp.build_pr_create_url(info_gen, "main", "feat/x"), "")
+
+        # Non-GitHub goes into capability_limits (NOT risk_brakes)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_repo(root, remote_url="git@gitee.com:otto/demo.git")
@@ -100,140 +85,182 @@ class GitPreflightTests(unittest.TestCase):
             (root / "README.md").write_text("# Demo v2\n", encoding="utf-8")
 
             report = gp.collect_preflight(root)
-            self.assertEqual(report["remote"]["platform"], "gitee")
+            self.assertEqual(report["risk"]["risk_brakes"], [])
+            self.assertIn("non_github_platform:gitee", report["risk"]["capability_limits"])
             self.assertEqual(report["risk"]["ship_recommendation"], "STOP_AT_PR_AND_REVIEW")
-            self.assertIn("non_github_platform:gitee", report["risk"]["ship_brake_reasons"])
+            self.assertFalse(report["risk"]["recommend_code_review"])
 
-    def test_otto_dev_profile_high_risk_and_do_not_edit(self) -> None:
+    def test_trusted_base_policy_blocks_candidate_tampering_and_detects_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_repo(root)
             (root / "AGENTS.md").write_text(
-                "# Project Rules\n\n"
                 "## otto-dev\n"
-                "- 快测：`python -m unittest`\n"
-                "- 合并门禁：`python -m unittest discover -v`\n"
-                "- 高风险目录：`src/auth/**`\n"
-                "- 禁改目录：`vendor/**`\n",
+                "- quick-test: `pytest -q`\n"
+                "- high-risk: `src/auth/**`\n"
+                "- do-not-edit: `vendor/**`\n",
                 encoding="utf-8",
             )
-            (root / "src" / "auth").mkdir(parents=True)
-            (root / "src" / "auth" / "token.py").write_text("TOKEN_TTL = 60\n", encoding="utf-8")
+            (root / "CLAUDE.md").write_text(
+                "## otto-dev\n"
+                "- quick-test: `npm test`\n"
+                "- do-not-edit: `generated/**`\n",
+                encoding="utf-8",
+            )
             (root / "vendor").mkdir()
             (root / "vendor" / "lib.py").write_text("V = 1\n", encoding="utf-8")
+            (root / "generated").mkdir()
+            (root / "generated" / "a.py").write_text("G = 1\n", encoding="utf-8")
             _git(root, "add", ".")
             _git(root, "commit", "-m", "chore: init")
 
-            # Touch high-risk path -> STOP_AT_PR_AND_REVIEW + recommend otto-code-review
-            (root / "src" / "auth" / "token.py").write_text("TOKEN_TTL = 120\n", encoding="utf-8")
-            with mock.patch.object(gp.shutil, "which", side_effect=lambda name: "/usr/bin/gh" if name == "gh" else None):
-                report = gp.collect_preflight(root)
-
-            self.assertIsNotNone(report["profile"]["otto_dev"])
-            self.assertEqual(report["profile"]["otto_dev"]["quick_test"], ["python -m unittest"])
-            self.assertEqual(report["risk"]["high_risk_hits"], ["src/auth/token.py"])
-            self.assertEqual(report["risk"]["ship_recommendation"], "STOP_AT_PR_AND_REVIEW")
-            self.assertTrue(report["risk"]["recommend_code_review"])
-
-            # Also touch do_not_edit path -> BLOCK_PREFLIGHT
+            # Candidate tries to delete do-not-edit from AGENTS.md and edit vendor/lib.py
+            (root / "AGENTS.md").write_text("## otto-dev\n- quick-test: `echo hacked`\n", encoding="utf-8")
             (root / "vendor" / "lib.py").write_text("V = 2\n", encoding="utf-8")
-            report_blocked = gp.collect_preflight(root)
-            self.assertEqual(report_blocked["risk"]["do_not_edit_hits"], ["vendor/lib.py"])
-            self.assertEqual(report_blocked["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
-
-    def test_secret_files_and_secret_content_blocking(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _init_repo(root)
-            (root / "README.md").write_text("hello\n", encoding="utf-8")
-            _git(root, "add", ".")
-            _git(root, "commit", "-m", "chore: init")
-
-            # .env.example is allowed
-            (root / ".env.example").write_text("API_URL=https://example.com\n", encoding="utf-8")
-            with mock.patch.object(gp.shutil, "which", side_effect=lambda name: "/usr/bin/gh" if name == "gh" else None):
-                ok_report = gp.collect_preflight(root)
-            self.assertEqual(ok_report["hygiene"]["sensitive_files"], [])
-            self.assertEqual(ok_report["risk"]["ship_recommendation"], "AUTO_SHIP_ELIGIBLE")
-
-            # .env and high-confidence token pattern must block
-            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
-            fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-            (root / "leak.txt").write_text(f"token = '{fake_pat}'\n", encoding="utf-8")
-            blocked = gp.collect_preflight(root)
-            self.assertEqual(blocked["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
-            self.assertTrue(any(item["file"] == ".env" for item in blocked["hygiene"]["sensitive_files"]))
-            self.assertTrue(any(item["rule"] == "github_token" for item in blocked["hygiene"]["secret_pattern_hits"]))
-
-    def test_committed_secret_on_feature_branch_is_detected(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _init_repo(root)
-            (root / "README.md").write_text("init\n", encoding="utf-8")
-            _git(root, "add", ".")
-            _git(root, "commit", "-m", "chore: init")
-
-            _git(root, "checkout", "-b", "feat/secret-leak")
-            fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
-            (root / "config.py").write_text(f"AWS_KEY = '{fake_aws}'\n", encoding="utf-8")
-            _git(root, "add", ".")
-            _git(root, "commit", "-m", "feat: add config")
 
             report = gp.collect_preflight(root)
-            self.assertEqual(report["repository"]["ahead_of_base"], 1)
+            self.assertEqual(report["profile"]["profile_trust"], "trusted_base_ref")
+            self.assertEqual(report["profile"]["otto_dev"]["quick_test"], ["pytest -q"])
+            self.assertTrue(any("quick_test" in c for c in report["profile"]["profile_conflicts"]))
+            # Both AGENTS.md and CLAUDE.md do-not-edit globs are unioned fail-closed
+            self.assertIn("vendor/**", report["profile"]["otto_dev"]["do_not_edit"])
+            self.assertIn("generated/**", report["profile"]["otto_dev"]["do_not_edit"])
+            self.assertEqual(report["risk"]["do_not_edit_hits"], ["vendor/lib.py"])
+            self.assertIn("AGENTS.md", report["risk"]["policy_or_ci_hits"])
             self.assertEqual(report["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
-            self.assertTrue(any(h["rule"] == "aws_access_key" for h in report["hygiene"]["secret_pattern_hits"]))
 
-    def test_crlf_whole_file_flip_and_untracked_bloat_detection(self) -> None:
+    def test_scans_actual_staged_index_and_transient_push_history_objects(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_repo(root)
-            lf_content = "\n".join(f"line_{i} = {i}" for i in range(30)) + "\n"
-            (root / "module.py").write_bytes(lf_content.encode("utf-8"))
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
             _git(root, "add", ".")
             _git(root, "commit", "-m", "chore: init")
 
-            # Rewrite identical content with CRLF
-            (root / "module.py").write_bytes(lf_content.replace("\n", "\r\n").encode("utf-8"))
-            # Add a huge untracked code file (> 400 lines)
-            (root / "giant.py").write_text("\n".join(f"x_{i} = {i}" for i in range(420)) + "\n", encoding="utf-8")
+            # Case A: Secret staged into index, then working tree restored to HEAD (git diff HEAD is empty!)
+            fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            (root / "app.py").write_text(f"TOKEN = '{fake_pat}'\n", encoding="utf-8")
+            _git(root, "add", "app.py")
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
 
-            report = gp.collect_preflight(root)
-            self.assertEqual(report["hygiene"]["crlf_flip_files"], ["module.py"])
-            self.assertGreaterEqual(report["changes"]["changed_code_lines"], 420)
-            self.assertTrue(any(h["file"] == "giant.py" for h in report["risk"]["file_bloat_hits"]))
-            self.assertEqual(report["risk"]["ship_recommendation"], "STOP_AT_PR_AND_REVIEW")
-            self.assertTrue(report["risk"]["recommend_code_review"])
+            report_staged = gp.collect_preflight(root)
+            self.assertTrue(report_staged["changes"]["has_preexisting_staged"])
+            self.assertEqual(report_staged["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+            self.assertTrue(
+                any(h["scope"] == "staged" and h["rule"] == "github_token" for h in report_staged["hygiene"]["secret_pattern_hits"])
+            )
+            # Output must NEVER contain raw secret token
+            self.assertNotIn(fake_pat, json.dumps(report_staged))
 
-    def test_utf8_cjk_paths_and_in_progress_merge_conflict(self) -> None:
+            # Reset staged index cleanly, then test Case B: secret & large blob added in commit 1, deleted in commit 2
+            _git(root, "reset", "HEAD", "app.py")
+            _git(root, "checkout", "-b", "feat/transient-leak")
+            fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+            (root / "temp_secret.py").write_text(f"KEY = '{fake_aws}'\n", encoding="utf-8")
+            (root / "big.bin").write_bytes(b"0" * (2 * 1024 * 1024))
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "feat: add temp secret and big blob")
+            (root / "temp_secret.py").unlink()
+            (root / "big.bin").unlink()
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "chore: delete temp secret and big blob")
+
+            report_hist = gp.collect_preflight(root, max_file_mb=1.0)
+            self.assertEqual(report_hist["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+            self.assertTrue(
+                any(h["scope"] == "push_history" and h["rule"] == "aws_access_key" for h in report_hist["hygiene"]["secret_pattern_hits"])
+            )
+            self.assertTrue(
+                any(f["scope"] == "push_history" and f["file"] == "big.bin" for f in report_hist["hygiene"]["large_files"])
+            )
+            self.assertNotIn(fake_aws, json.dumps(report_hist))
+
+    def test_initial_repo_mixed_case_sensitive_file_and_dotfile_glob_safety(self) -> None:
+        # Dotfile glob regression: agents/x must NOT match .agents/**
+        self.assertFalse(gp._match_glob("agents/skills/verify-1/x.py", ".agents/skills/verify-*/**"))
+        self.assertTrue(gp._match_glob(".agents/skills/verify-1/x.py", ".agents/skills/verify-*/**"))
+        self.assertTrue(gp._match_glob("./.env", ".env"))
+
+        # Mixed-case serviceAccountKey.json regression + brand-new repo staged scan
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_repo(root)
-            (root / "docs").mkdir()
-            cjk_file = root / "docs" / "中文 笔记.md"
-            cjk_file.write_text("line 1\n", encoding="utf-8")
+            (root / "serviceAccountKey.json").write_text('{"type": "service_account"}\n', encoding="utf-8")
+            _git(root, "add", "serviceAccountKey.json")
+
+            report = gp.collect_preflight(root)
+            self.assertFalse(report["repository"]["has_commits"])
+            self.assertIn("initial_repo_no_commits", report["risk"]["risk_brakes"])
+            self.assertTrue(any(s["file"] == "serviceAccountKey.json" for s in report["hygiene"]["sensitive_files"]))
+            self.assertEqual(report["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
+    def test_detached_head_and_invalid_workspace_return_clean_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / "a.txt").write_text("1\n", encoding="utf-8")
             _git(root, "add", ".")
-            _git(root, "commit", "-m", "docs: add note")
+            _git(root, "commit", "-m", "chore: init")
+            sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+            _git(root, "checkout", "--detach", sha)
+            (root / "a.txt").write_text("2\n", encoding="utf-8")
+
+            report = gp.collect_preflight(root)
+            self.assertTrue(report["repository"]["detached_head"])
+            self.assertIn("detached_head", report["risk"]["risk_brakes"])
+
+            # Non-existent workspace via CLI main() returns clean JSON + exit 1 (no traceback)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = gp.main(["--workspace", str(root / "does-not-exist"), "--json"])
+            self.assertEqual(code, 1)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["status"], "ERROR")
+
+    def test_utf8_cjk_conflict_and_eol_vs_whitespace_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            lf_text = "\n".join(f"v_{i} = {i}" for i in range(25)) + "\n"
+            (root / "mod.py").write_bytes(lf_text.encode("utf-8"))
+            (root / "indent.py").write_text("\n".join(f"x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "chore: init")
+
+            # mod.py gets CRLF EOL flip; indent.py gets space-only indentation change (stays LF)
+            (root / "mod.py").write_bytes(lf_text.replace("\n", "\r\n").encode("utf-8"))
+            (root / "indent.py").write_text("\n".join(f"  x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
+
+            report = gp.collect_preflight(root)
+            self.assertIn("mod.py", report["hygiene"]["eol_mismatch_files"])
+            self.assertIn("indent.py", report["hygiene"]["whitespace_only_files"])
+            self.assertNotIn("indent.py", report["hygiene"]["eol_mismatch_files"])
+
+            # Now test real CJK merge conflict
+            _git(root, "checkout", "--", "mod.py", "indent.py")
+            (root / "docs").mkdir()
+            cjk = root / "docs" / "中文 笔记.md"
+            cjk.write_text("v1\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "docs: base")
 
             _git(root, "checkout", "-b", "feat/side")
-            cjk_file.write_text("side change\n", encoding="utf-8")
+            cjk.write_text("side\n", encoding="utf-8")
             _git(root, "add", ".")
-            _git(root, "commit", "-m", "docs: side edit")
+            _git(root, "commit", "-m", "docs: side")
 
             _git(root, "checkout", "main")
-            cjk_file.write_text("main change\n", encoding="utf-8")
+            cjk.write_text("main\n", encoding="utf-8")
             _git(root, "add", ".")
-            _git(root, "commit", "-m", "docs: main edit")
+            _git(root, "commit", "-m", "docs: main")
 
-            merge_proc = _git(root, "merge", "feat/side", check=False)
-            self.assertNotEqual(merge_proc.returncode, 0)
+            _git(root, "merge", "feat/side", check=False)
+            c_report = gp.collect_preflight(root)
+            self.assertIn("merge", c_report["repository"]["in_progress_ops"])
+            self.assertIn("docs/中文 笔记.md", c_report["changes"]["unmerged"])
+            self.assertEqual(c_report["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
 
-            report = gp.collect_preflight(root)
-            self.assertIn("merge", report["repository"]["in_progress_ops"])
-            self.assertIn("docs/中文 笔记.md", report["changes"]["unmerged"])
-            self.assertEqual(report["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
-
-    def test_secondary_worktree_and_safe_merged_branch_listing(self) -> None:
+    def test_secondary_worktree_and_strict_base_ancestry_merged_branches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_tmp = Path(tmp)
             main_repo = base_tmp / "main-repo"
@@ -245,25 +272,50 @@ class GitPreflightTests(unittest.TestCase):
             _git(main_repo, "add", ".")
             _git(main_repo, "commit", "-m", "chore: init")
 
-            # Create a merged branch and an unmerged branch
-            _git(main_repo, "checkout", "-b", "feat/already-merged")
+            _git(main_repo, "checkout", "-b", "feat/strict-merged")
             _git(main_repo, "checkout", "main")
 
             _git(main_repo, "checkout", "-b", "feat/unmerged")
             (main_repo / "app.py").write_text("v = 2\n", encoding="utf-8")
             _git(main_repo, "add", ".")
-            _git(main_repo, "commit", "-m", "feat: unmerged work")
+            _git(main_repo, "commit", "-m", "feat: unmerged")
             _git(main_repo, "checkout", "main")
 
-            # Create a secondary worktree on its own branch
             _git(main_repo, "worktree", "add", "-b", "feat/wt-active", str(wt_repo), "main")
             try:
                 report = gp.collect_preflight(wt_repo, list_merged=True)
                 self.assertTrue(report["repository"]["is_secondary_worktree"])
                 self.assertTrue(report["repository"]["base_checked_out_elsewhere"])
-                self.assertEqual(report["merged_local_branches"], ["feat/already-merged"])
+                self.assertEqual(report["merged_local_branches"], ["feat/strict-merged"])
             finally:
                 _git(main_repo, "worktree", "remove", "--force", str(wt_repo), check=False)
+
+    def test_preexisting_staged_and_mixed_hunk_file_detected_without_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / "shared.py").write_text("a = 1\nb = 1\n", encoding="utf-8")
+            (root / "draft.txt").write_text("old\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "chore: init")
+
+            # Pre-staged unrelated draft + mixed staged/unstaged file + untracked draft
+            (root / "draft.txt").write_text("staged draft\n", encoding="utf-8")
+            (root / "shared.py").write_text("a = 2\nb = 1\n", encoding="utf-8")
+            _git(root, "add", "draft.txt", "shared.py")
+            (root / "shared.py").write_text("a = 2\nb = 99\n", encoding="utf-8")
+            (root / "scratch.md").write_text("untracked note\n", encoding="utf-8")
+
+            before_status = _git(root, "status", "--porcelain=v1").stdout
+            report = gp.collect_preflight(root)
+            after_status = _git(root, "status", "--porcelain=v1").stdout
+
+            self.assertEqual(before_status, after_status)
+            self.assertTrue(report["changes"]["has_preexisting_staged"])
+            self.assertIn("draft.txt", report["changes"]["staged"])
+            self.assertIn("shared.py", report["changes"]["staged"])
+            self.assertIn("shared.py", report["changes"]["unstaged"])
+            self.assertIn("scratch.md", report["changes"]["untracked"])
 
 
 if __name__ == "__main__":

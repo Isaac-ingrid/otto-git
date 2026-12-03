@@ -10,7 +10,7 @@
   <!-- Header -->
   <g id="wf-header" transform="translate(46 40)">
     <text x="0" y="10" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.0">EXECUTION RAIL &amp; SAFETY BOUNDARIES</text>
-    <text x="0" y="46" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700">Preflight first, brake on risk, verify MERGED before sync</text>
+    <text x="0" y="46" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700">Trusted preflight, risk brake at PR, pure head-locked merge</text>
   </g>
   <line x1="46" y1="100" x2="1154" y2="100" stroke="#E3E9E6" stroke-width="1"/>
 
@@ -20,10 +20,10 @@
     <text x="22" y="34" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">01 · READ-ONLY PREFLIGHT</text>
     <text x="22" y="66" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">git_preflight.py</text>
 
-    <text x="22" y="106" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Detect host, base, worktree</text>
-    <text x="22" y="136" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Load AGENTS.md otto-dev</text>
-    <text x="22" y="166" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Scan secrets &amp; CRLF flips</text>
-    <text x="22" y="196" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Flag bloat &amp; do_not_edit</text>
+    <text x="22" y="106" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Load trusted base otto-dev</text>
+    <text x="22" y="136" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Scan index + push history</text>
+    <text x="22" y="166" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Flag policy, CI &amp; submodules</text>
+    <text x="22" y="196" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Sanitize URLs, fail closed</text>
 
     <rect x="22" y="216" width="286" height="32" rx="8" fill="#FCECE9"/>
     <text x="165" y="238" text-anchor="middle" fill="#A63124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">Exit 2 on blockers</text>
@@ -38,13 +38,13 @@
   <!-- Stage 2 -->
   <g id="stage-modes" transform="translate(432 118)">
     <rect x="0" y="0" width="336" height="264" rx="14" fill="#EAF0ED"/>
-    <text x="22" y="34" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · MODE &amp; STOP BOUNDARY</text>
-    <text x="22" y="66" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">Route by intent</text>
+    <text x="22" y="34" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · EXPLICIT AUTHORIZATION</text>
+    <text x="22" y="66" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">Route by grant</text>
 
-    <text x="22" y="106" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Commit: local atomic only</text>
-    <text x="22" y="136" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• PR: push + English PR/MR</text>
-    <text x="22" y="166" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Ship: risk-gated end-to-end</text>
-    <text x="22" y="196" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Sync: ff-only &amp; safe clean</text>
+    <text x="22" y="106" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Commit: verify staged diff</text>
+    <text x="22" y="136" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• PR: worktree + English PR</text>
+    <text x="22" y="166" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Ship: risk-braked merge</text>
+    <text x="22" y="196" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Sync / Clean / Recover</text>
 
     <rect x="22" y="216" width="292" height="32" rx="8" fill="#FFFFFF"/>
     <text x="168" y="238" text-anchor="middle" fill="#2E3A34" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Direct push: explicit only</text>
@@ -71,9 +71,9 @@
     <rect x="20" y="156" width="290" height="90" rx="10" fill="#E6F3EE"/>
     <text x="34" y="182" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">LOW-RISK GITHUB PR</text>
     <text x="34" y="208" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">wait_and_merge.py lock</text>
-    <text x="34" y="234" fill="#52615A" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">MERGED + safe local sync</text>
+    <text x="34" y="234" fill="#52615A" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">MERGED or QUEUED state</text>
   </g>
 
   <!-- Footer -->
-  <text x="46" y="414" fill="#52615A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">No force push  ·  No reset --hard  ·  No --no-verify  ·  Optional --probe-vercel auto|on|off</text>
+  <text x="46" y="414" fill="#52615A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Zero-write --dry-run  ·  No auto branch delete  ·  Global deadline  ·  Diagnostic --probe-vercel</text>
 </svg>

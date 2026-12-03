@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,17 +15,9 @@ assert SPEC and SPEC.loader
 wm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(wm)
 
-
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        check=check,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+MERGE_SHA = "c" * 40
 
 
 class FakeClock:
@@ -48,47 +39,120 @@ class FakeClock:
 def make_pr(
     *,
     state: str = "OPEN",
+    is_draft: bool = False,
+    base_ref: str = "main",
+    head_oid: str = SHA_A,
     mergeable: str = "MERGEABLE",
     merge_state: str = "CLEAN",
     review_decision: str = "",
     rollup: list | None = None,
-    head_oid: str = "c8cd904abc1234",
     merge_oid: str | None = None,
+    merge_queue_entry: dict | None = None,
+    auto_merge_request: dict | None = None,
 ) -> dict:
     return {
         "number": 15,
         "state": state,
         "url": "https://github.com/Isaac-ingrid/demo-repo/pull/15",
-        "isDraft": False,
+        "isDraft": is_draft,
         "headRefName": "feat/demo-change",
         "headRefOid": head_oid,
-        "headRepositoryOwner": {"login": "Isaac-ingrid"},
-        "baseRefName": "main",
+        "baseRefName": base_ref,
         "mergeable": mergeable,
         "mergeStateStatus": merge_state,
         "reviewDecision": review_decision,
         "statusCheckRollup": rollup if rollup is not None else [],
         "mergedAt": "2026-12-03T12:05:00Z" if state == "MERGED" else None,
-        "mergeCommit": {"oid": merge_oid or "1b7e9ff1234567"} if state == "MERGED" else None,
+        "mergeCommit": {"oid": merge_oid or MERGE_SHA} if state == "MERGED" else None,
+        "mergeQueueEntry": merge_queue_entry,
+        "autoMergeRequest": auto_merge_request,
     }
 
 
-class WaitAndMergeUnitTests(unittest.TestCase):
+class WaitAndMergeV11Tests(unittest.TestCase):
     def run_flow(self, runner, clock: FakeClock, **kwargs) -> tuple[int, dict]:
+        defaults = {
+            "pr": "15",
+            "repo": "github.com/Isaac-ingrid/demo-repo",
+            "expected_base": "main",
+            "expected_head": SHA_A,
+            "run": runner,
+            "sleep_fn": clock.sleep,
+            "clock_fn": clock.monotonic,
+            "now_utc_fn": clock.now_utc,
+        }
+        defaults.update(kwargs)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = wm.wait_and_merge(
-                pr="15",
-                repo="Isaac-ingrid/demo-repo",
-                run=runner,
-                sleep_fn=clock.sleep,
-                clock_fn=clock.monotonic,
-                now_utc_fn=clock.now_utc,
-                **kwargs,
-            )
+            code = wm.wait_and_merge(**defaults)
         return code, json.loads(buf.getvalue())
 
-    def test_clean_pr_merges_with_match_head_commit_and_deletes_remote_branch(self) -> None:
+    def test_identity_locks_reject_short_sha_head_drift_missing_head_and_base_mismatch(self) -> None:
+        calls: list[list[str]] = []
+
+        def no_write_runner(data: dict):
+            def _r(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+                raise AssertionError(f"unexpected write command: {cmd}")
+            return _r
+
+        # Short SHA rejected before invoking gh
+        code_short, out_short = self.run_flow(no_write_runner(make_pr()), FakeClock(), expected_head="abcdef12")
+        self.assertEqual(code_short, wm.EXIT_ERROR)
+        self.assertEqual(calls, [])
+
+        # First poll sees different head SHA -> EXIT_HEAD_CHANGED, zero writes
+        code_drift, out_drift = self.run_flow(no_write_runner(make_pr(head_oid=SHA_B)), FakeClock())
+        self.assertEqual(code_drift, wm.EXIT_HEAD_CHANGED)
+        self.assertEqual(out_drift["actualHeadOid"], SHA_B)
+
+        # Missing headRefOid -> EXIT_HEAD_CHANGED, zero writes
+        code_missing, _ = self.run_flow(no_write_runner(make_pr(head_oid="")), FakeClock())
+        self.assertEqual(code_missing, wm.EXIT_HEAD_CHANGED)
+
+        # Base branch drifted -> EXIT_TARGET_MISMATCH, zero writes
+        code_base, out_base = self.run_flow(no_write_runner(make_pr(base_ref="develop")), FakeClock())
+        self.assertEqual(code_base, wm.EXIT_TARGET_MISMATCH)
+        self.assertEqual(out_base["actualBase"], "develop")
+
+        # Host-qualified GHES repo passed verbatim
+        calls.clear()
+        self.run_flow(no_write_runner(make_pr()), FakeClock(), repo="ghe.corp.internal/team/app", dry_run=True)
+        self.assertIn("ghe.corp.internal/team/app", calls[0])
+
+    def test_dry_run_already_merged_and_draft_perform_zero_writes(self) -> None:
+        calls: list[list[str]] = []
+
+        def strict_read_only(data: dict):
+            def _r(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+                raise AssertionError(f"write command forbidden: {cmd}")
+            return _r
+
+        # dry-run on open PR -> READY_TO_MERGE, zero writes
+        code_dry, out_dry = self.run_flow(strict_read_only(make_pr()), FakeClock(), dry_run=True)
+        self.assertEqual(code_dry, wm.EXIT_MERGED)
+        self.assertEqual(out_dry["status"], "READY_TO_MERGE")
+
+        # Already MERGED PR with matching SHA -> MERGED, zero DELETE / git calls
+        code_merged, out_merged = self.run_flow(strict_read_only(make_pr(state="MERGED")), FakeClock(), dry_run=True)
+        self.assertEqual(code_merged, wm.EXIT_MERGED)
+        self.assertTrue(out_merged["alreadyMerged"])
+
+        # Already MERGED PR with mismatched SHA -> EXIT_HEAD_CHANGED, zero writes
+        code_bad, _ = self.run_flow(strict_read_only(make_pr(state="MERGED", head_oid=SHA_B)), FakeClock())
+        self.assertEqual(code_bad, wm.EXIT_HEAD_CHANGED)
+
+        # Draft PR -> EXTERNAL_BLOCKER, never calls gh pr ready
+        code_draft, out_draft = self.run_flow(strict_read_only(make_pr(is_draft=True)), FakeClock())
+        self.assertEqual(code_draft, wm.EXIT_EXTERNAL_BLOCKER)
+        self.assertEqual(out_draft["reason"], "pr_is_draft")
+
+    def test_clean_merge_locks_full_sha_and_executes_no_branch_deletion(self) -> None:
         clock = FakeClock()
         calls: list[list[str]] = []
         merged = False
@@ -97,146 +161,149 @@ class WaitAndMergeUnitTests(unittest.TestCase):
             nonlocal merged
             calls.append(cmd)
             if cmd[:3] == ["gh", "pr", "view"]:
-                data = make_pr(state="MERGED", merge_oid="1b7e9ff1234567") if merged else make_pr()
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                merged = True
-                return subprocess.CompletedProcess(cmd, 0, "Merged", "")
-            if cmd[:3] == ["gh", "api", "-X"] and "DELETE" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(runner, clock)
-        self.assertEqual(code, wm.EXIT_MERGED)
-        self.assertEqual(out["status"], "MERGED")
-        self.assertTrue(out["remoteBranchDeleted"])
-        self.assertEqual(out["remoteBranchDeleteNote"], "deleted")
-        merge_calls = [c for c in calls if c[:3] == ["gh", "pr", "merge"]]
-        self.assertEqual(len(merge_calls), 1)
-        self.assertIn("--match-head-commit", merge_calls[0])
-        self.assertIn("c8cd904abc1234", merge_calls[0])
-
-    def test_settle_grace_prevents_premature_merge_before_ci_starts(self) -> None:
-        clock = FakeClock()
-        polls = 0
-        merged = False
-
-        def runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            nonlocal polls, merged
-            if cmd[:3] == ["gh", "pr", "view"]:
-                polls += 1
-                if merged:
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(state="MERGED")), "")
-                if polls <= 2:
-                    # CI has not registered checks yet
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=[])), "")
-                if polls == 3:
-                    rollup = [{"__typename": "CheckRun", "name": "tests", "status": "IN_PROGRESS", "conclusion": ""}]
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=rollup)), "")
-                rollup = [{"__typename": "CheckRun", "name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}]
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=rollup)), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                merged = True
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[:3] == ["gh", "api", "-X"]:
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(runner, clock, settle_grace=10, interval=5)
-        self.assertEqual(code, wm.EXIT_MERGED)
-        self.assertGreaterEqual(polls, 5)
-        self.assertGreater(clock.now, 0.0)
-
-    def test_settle_grace_proceeds_when_no_ci_triggers(self) -> None:
-        clock = FakeClock()
-        merged = False
-
-        def runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            nonlocal merged
-            if cmd[:3] == ["gh", "pr", "view"]:
-                data = make_pr(state="MERGED") if merged else make_pr(rollup=[])
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                merged = True
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[:3] == ["gh", "api", "-X"]:
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(runner, clock, settle_grace=10)
-        self.assertEqual(code, wm.EXIT_MERGED)
-        self.assertGreaterEqual(clock.now, 10.0)
-
-    def test_head_changed_during_wait_aborts_merge(self) -> None:
-        clock = FakeClock()
-        polls = 0
-
-        def runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            nonlocal polls
-            if cmd[:3] == ["gh", "pr", "view"]:
-                polls += 1
-                rollup = [{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
-                oid = "aaaa1111bbbb" if polls == 1 else "cccc2222dddd"
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(head_oid=oid, rollup=rollup)), "")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(runner, clock, interval=5)
-        self.assertEqual(code, wm.EXIT_HEAD_CHANGED)
-        self.assertEqual(out["status"], "HEAD_CHANGED")
-        self.assertEqual(out["expectedHeadOid"], "aaaa1111bbbb")
-        self.assertEqual(out["actualHeadOid"], "cccc2222dddd")
-
-    def test_merge_error_distinguishes_behind_and_head_changed(self) -> None:
-        clock = FakeClock()
-
-        def behind_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["gh", "pr", "view"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr()), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                return subprocess.CompletedProcess(cmd, 1, "", "Base branch was modified; branch is out-of-date")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(behind_runner, clock)
-        self.assertEqual(code, wm.EXIT_BEHIND)
-        self.assertEqual(out["status"], "BEHIND")
-
-        def head_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["gh", "pr", "view"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr()), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                return subprocess.CompletedProcess(cmd, 1, "", "Head branch was modified. Review and try the merge again.")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code2, out2 = self.run_flow(head_runner, FakeClock())
-        self.assertEqual(code2, wm.EXIT_HEAD_CHANGED)
-        self.assertEqual(out2["status"], "HEAD_CHANGED")
-
-    def test_transient_fetch_error_retries_and_auto_delete_422_tolerated(self) -> None:
-        clock = FakeClock()
-        attempts = 0
-        merged = False
-
-        def runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            nonlocal attempts, merged
-            if cmd[:3] == ["gh", "pr", "view"]:
-                attempts += 1
-                if attempts == 1:
-                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
                 data = make_pr(state="MERGED") if merged else make_pr()
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
             if cmd[:3] == ["gh", "pr", "merge"]:
                 merged = True
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[:3] == ["gh", "api", "-X"] and "DELETE" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, "", "gh: Reference does not exist (HTTP 422)")
-            raise AssertionError(f"unexpected command: {cmd}")
+                return subprocess.CompletedProcess(cmd, 0, "Merged", "")
+            raise AssertionError(f"unexpected command (no branch delete/git sync allowed): {cmd}")
 
         code, out = self.run_flow(runner, clock)
         self.assertEqual(code, wm.EXIT_MERGED)
-        self.assertTrue(out["remoteBranchDeleted"])
-        self.assertEqual(out["remoteBranchDeleteNote"], "already_deleted")
+        self.assertEqual(out["status"], "MERGED")
+        merge_cmds = [c for c in calls if c[:3] == ["gh", "pr", "merge"]]
+        self.assertEqual(len(merge_cmds), 1)
+        self.assertIn("--match-head-commit", merge_cmds[0])
+        self.assertIn(SHA_A, merge_cmds[0])
 
-    def test_optional_vercel_probe_respects_off_and_auto_modes(self) -> None:
+    def test_ci_fast_check_settle_grace_require_check_rerun_and_unknown_timeout(self) -> None:
+        # 1. Fast check passes at t=0, slow check registers at t=6 and passes at t=12 -> waits through settle_grace
+        clock = FakeClock()
+        merged = False
+
+        def settle_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            nonlocal merged
+            if cmd[:3] == ["gh", "pr", "view"]:
+                if merged:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(state="MERGED")), "")
+                if clock.now < 6:
+                    rollup = [{"__typename": "CheckRun", "name": "fast-lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+                elif clock.now < 12:
+                    rollup = [
+                        {"__typename": "CheckRun", "name": "fast-lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "CheckRun", "name": "slow-test", "status": "IN_PROGRESS", "conclusion": ""},
+                    ]
+                else:
+                    rollup = [
+                        {"__typename": "CheckRun", "name": "fast-lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "CheckRun", "name": "slow-test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=rollup)), "")
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                merged = True
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        code, _ = self.run_flow(settle_runner, clock, settle_grace=10, interval=6)
+        self.assertEqual(code, wm.EXIT_MERGED)
+        self.assertGreaterEqual(clock.now, 12.0)
+
+        # 2. --require-check missing hits timeout cleanly
+        def missing_req_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            rollup = [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=rollup)), "")
+
+        code_req, out_req = self.run_flow(
+            missing_req_runner, FakeClock(), require_checks={"unit-tests"}, timeout=10, interval=5
+        )
+        self.assertEqual(code_req, wm.EXIT_CHECKS_TIMEOUT)
+        self.assertEqual(out_req["missingRequiredChecks"], ["unit-tests"])
+
+        # 3. Old failed attempt + newer successful rerun of same check -> passes!
+        rerun_rollup = [
+            {
+                "__typename": "CheckRun",
+                "name": "unit-tests",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-03T11:50:00Z",
+                "completedAt": "2026-12-03T11:52:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "unit-tests",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-03T11:55:00Z",
+                "completedAt": "2026-12-03T11:57:00Z",
+            },
+        ]
+        code_rerun, out_rerun = self.run_flow(
+            lambda cmd, timeout=30: subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(rollup=rerun_rollup)), ""),
+            FakeClock(),
+            dry_run=True,
+        )
+        self.assertEqual(code_rerun, wm.EXIT_MERGED)
+        self.assertEqual(out_rerun["status"], "READY_TO_MERGE")
+
+        # 4. mergeable == UNKNOWN reaching deadline MUST timeout (never break into merge!)
+        def unknown_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(mergeable="UNKNOWN")), "")
+            raise AssertionError(f"must never call merge when UNKNOWN timed out: {cmd}")
+
+        code_unk, out_unk = self.run_flow(unknown_runner, FakeClock(), timeout=6, interval=3)
+        self.assertEqual(code_unk, wm.EXIT_CHECKS_TIMEOUT)
+        self.assertEqual(out_unk["reason"], "mergeable_unknown_timeout")
+
+    def test_merge_queue_and_auto_merge_and_shared_deadline(self) -> None:
+        # Merge queue -> status QUEUED (exit 8)
+        enqueued = False
+
+        def queue_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            nonlocal enqueued
+            if cmd[:3] == ["gh", "pr", "view"]:
+                data = make_pr(state="OPEN", merge_queue_entry={"position": 1}) if enqueued else make_pr()
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                enqueued = True
+                return subprocess.CompletedProcess(cmd, 0, "Added to merge queue", "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        code_q, out_q = self.run_flow(queue_runner, FakeClock())
+        self.assertEqual(code_q, wm.EXIT_MERGE_NOT_COMPLETED)
+        self.assertEqual(out_q["status"], "QUEUED")
+
+        # Auto-merge enabled -> status AUTO_MERGE_ENABLED (exit 8)
+        auto_set = False
+
+        def auto_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            nonlocal auto_set
+            if cmd[:3] == ["gh", "pr", "view"]:
+                data = make_pr(state="OPEN", auto_merge_request={"mergeMethod": "SQUASH"}) if auto_set else make_pr()
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                auto_set = True
+                return subprocess.CompletedProcess(cmd, 0, "Auto-merge enabled", "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        code_a, out_a = self.run_flow(auto_runner, FakeClock())
+        self.assertEqual(code_a, wm.EXIT_MERGE_NOT_COMPLETED)
+        self.assertEqual(out_a["status"], "AUTO_MERGE_ENABLED")
+
+        # Shared global deadline across fetch retries never exceeds timeout
+        clock = FakeClock()
+
+        def flaky_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502 Bad Gateway")
+
+        code_t, out_t = self.run_flow(flaky_runner, clock, timeout=3, max_fetch_retries=5)
+        self.assertEqual(code_t, wm.EXIT_CHECKS_TIMEOUT)
+        self.assertLessEqual(clock.now, 3.0)
+
+    def test_optional_vercel_diagnostic_only_by_default_and_sha_verified_bypass(self) -> None:
         rollup = [
             {
                 "__typename": "StatusContext",
@@ -247,184 +314,79 @@ class WaitAndMergeUnitTests(unittest.TestCase):
             }
         ]
 
-        # probe_vercel="off" -> never invokes vercel CLI, hits hard timeout
-        def off_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        # 1. Default (allow_vercel_bypass=False): Ready emits vercelDiagnostics, does NOT bypass pending
+        def diag_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(merge_state="UNSTABLE", rollup=rollup)), "")
-            raise AssertionError(f"unexpected command when probe_vercel=off: {cmd}")
+            if cmd[:2] == ["/usr/bin/vercel", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, f"  status\t● Ready\n  commit\t{SHA_A}\n", "")
+            raise AssertionError(f"must not merge without --allow-vercel-bypass: {cmd}")
 
-        code_off, out_off = self.run_flow(
-            off_runner, FakeClock(), probe_vercel="off", timeout=15, interval=5, vercel_bin="/usr/bin/vercel"
+        code_d, out_d = self.run_flow(
+            diag_runner, FakeClock(), probe_vercel="auto", timeout=10, interval=5, vercel_bin="/usr/bin/vercel"
         )
-        self.assertEqual(code_off, wm.EXIT_CHECKS_TIMEOUT)
-        self.assertEqual(out_off["status"], "CHECKS_TIMEOUT")
+        self.assertEqual(code_d, wm.EXIT_CHECKS_TIMEOUT)
+        self.assertEqual(out_d["vercelDiagnostics"][0]["status"], "Ready")
 
-        # probe_vercel="auto" with Ready -> bypasses stale webhook
+        # 2. allow_vercel_bypass=True with MISMATCHED SHA refuses bypass
+        def mismatch_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(merge_state="UNSTABLE", rollup=rollup)), "")
+            if cmd[:2] == ["/usr/bin/vercel", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, f"  status\t● Ready\n  commit\t{SHA_B}\n", "")
+            raise AssertionError(f"must not bypass on mismatched SHA: {cmd}")
+
+        code_m, _ = self.run_flow(
+            mismatch_runner, FakeClock(), allow_vercel_bypass=True, timeout=10, interval=5, vercel_bin="/usr/bin/vercel"
+        )
+        self.assertEqual(code_m, wm.EXIT_CHECKS_TIMEOUT)
+
+        # 3. allow_vercel_bypass=True with non-zero vercel CLI exit code refuses bypass
+        def bad_rc_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(merge_state="UNSTABLE", rollup=rollup)), "")
+            if cmd[:2] == ["/usr/bin/vercel", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, f"  status\t● Ready\n  commit\t{SHA_A}\n", "auth error")
+            raise AssertionError(f"must not bypass on non-zero returncode: {cmd}")
+
+        code_rc, out_rc = self.run_flow(
+            bad_rc_runner, FakeClock(), allow_vercel_bypass=True, timeout=10, interval=5, vercel_bin="/usr/bin/vercel"
+        )
+        self.assertEqual(code_rc, wm.EXIT_CHECKS_TIMEOUT)
+        self.assertEqual(out_rc["vercelDiagnostics"][0]["status"], "PROBE_ERROR")
+
+        # 4. allow_vercel_bypass=True with rc=0 + Ready + EXACT matching SHA -> bypasses and merges
         merged = False
 
-        def ready_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        def verified_bypass_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
             nonlocal merged
             if cmd[:3] == ["gh", "pr", "view"]:
                 data = make_pr(state="MERGED") if merged else make_pr(merge_state="UNSTABLE", rollup=rollup)
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
             if cmd[:2] == ["/usr/bin/vercel", "inspect"]:
-                return subprocess.CompletedProcess(cmd, 0, "  status\t● Ready\n", "")
+                return subprocess.CompletedProcess(cmd, 0, f"  status\t● Ready\n  commit\t{SHA_A}\n", "")
             if cmd[:3] == ["gh", "pr", "merge"]:
                 merged = True
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[:3] == ["gh", "api", "-X"]:
-                return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(f"unexpected command: {cmd}")
 
-        code_on, out_on = self.run_flow(ready_runner, FakeClock(), probe_vercel="auto", vercel_bin="/usr/bin/vercel")
-        self.assertEqual(code_on, wm.EXIT_MERGED)
-        self.assertEqual(out_on["bypassReason"], "vercel_ready_webhook_stale")
+        code_ok, out_ok = self.run_flow(
+            verified_bypass_runner, FakeClock(), allow_vercel_bypass=True, vercel_bin="/usr/bin/vercel"
+        )
+        self.assertEqual(code_ok, wm.EXIT_MERGED)
+        self.assertEqual(out_ok["bypassReason"], "vercel_ready_sha_verified_bypass")
 
-        # probe_vercel="auto" with Error -> fails fast
+        # 5. Verified Vercel Error fails fast even without allow_vercel_bypass
         def err_runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(merge_state="UNSTABLE", rollup=rollup)), "")
             if cmd[:2] == ["/usr/bin/vercel", "inspect"]:
-                return subprocess.CompletedProcess(cmd, 0, "  status\t● Error\n", "")
+                return subprocess.CompletedProcess(cmd, 0, f"  status\t● Error\n  commit\t{SHA_A}\n", "")
             raise AssertionError(f"unexpected command: {cmd}")
 
-        code_err, out_err = self.run_flow(err_runner, FakeClock(), probe_vercel="auto", vercel_bin="/usr/bin/vercel")
-        self.assertEqual(code_err, wm.EXIT_CHECKS_FAILED)
-        self.assertEqual(out_err["failedChecks"][0]["vercelStatus"], "Error")
-
-    def test_refuses_false_positive_when_merge_command_leaves_pr_open(self) -> None:
-        clock = FakeClock()
-
-        def runner(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["gh", "pr", "view"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(make_pr(state="OPEN")), "")
-            if cmd[:3] == ["gh", "pr", "merge"]:
-                return subprocess.CompletedProcess(cmd, 0, "Auto-merge enabled", "")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        code, out = self.run_flow(runner, clock)
-        self.assertEqual(code, wm.EXIT_MERGE_NOT_COMPLETED)
-        self.assertEqual(out["status"], "MERGE_NOT_COMPLETED")
-
-
-class LocalSyncRealGitTests(unittest.TestCase):
-    def _setup_origin_and_clone(self, root: Path) -> tuple[Path, Path]:
-        bare = root / "origin.git"
-        local = root / "local"
-        bare.mkdir()
-        _git(bare, "init", "--bare", "-b", "main")
-        _git(root, "clone", str(bare), str(local))
-        _git(local, "config", "user.email", "dev@example.com")
-        _git(local, "config", "user.name", "Dev")
-        _git(local, "config", "commit.gpgsign", "false")
-        (local / "app.txt").write_text("v1\n", encoding="utf-8")
-        _git(local, "add", ".")
-        _git(local, "commit", "-m", "chore: init")
-        _git(local, "push", "-u", "origin", "main")
-        return bare, local
-
-    def test_sync_local_fast_forwards_and_safely_cleans_verified_squash_branch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bare, local = self._setup_origin_and_clone(root)
-
-            # Create feature branch with 2 commits
-            _git(local, "checkout", "-b", "feat/squash-me")
-            (local / "app.txt").write_text("v2\n", encoding="utf-8")
-            _git(local, "add", ".")
-            _git(local, "commit", "-m", "feat: step 1")
-            (local / "app.txt").write_text("v3\n", encoding="utf-8")
-            _git(local, "add", ".")
-            _git(local, "commit", "-m", "feat: step 2")
-            head_oid = _git(local, "rev-parse", "HEAD").stdout.strip()
-
-            # Simulate remote GitHub squash merge into origin/main from a separate clone
-            other = root / "other"
-            _git(root, "clone", str(bare), str(other))
-            _git(other, "config", "user.email", "gh@example.com")
-            _git(other, "config", "user.name", "GitHub")
-            _git(other, "config", "commit.gpgsign", "false")
-            (other / "app.txt").write_text("v3\n", encoding="utf-8")
-            _git(other, "add", ".")
-            _git(other, "commit", "-m", "feat: squashed (#15)")
-            _git(other, "push", "origin", "main")
-
-            verified_pr = {
-                "state": "MERGED",
-                "baseRefName": "main",
-                "headRefName": "feat/squash-me",
-                "headRefOid": head_oid,
-            }
-            res = wm.sync_local_after_merge(verified_pr, wm.make_runner(local))
-            self.assertEqual(res["baseSync"], "fast_forwarded")
-            self.assertEqual(res["localBranchCleanup"], "deleted_verified_squash")
-            self.assertEqual(_git(local, "branch", "--show-current").stdout.strip(), "main")
-            self.assertEqual((local / "app.txt").read_text(encoding="utf-8"), "v3\n")
-
-    def test_sync_local_preserves_unpushed_commits_and_diverged_main(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bare, local = self._setup_origin_and_clone(root)
-
-            # Make local main diverge with a local-only commit
-            (local / "local-only.txt").write_text("keep me\n", encoding="utf-8")
-            _git(local, "add", ".")
-            _git(local, "commit", "-m", "chore: local main commit")
-
-            # Feature branch has an extra local commit NOT matching merged head_oid
-            _git(local, "checkout", "-b", "feat/extra-local", "origin/main")
-            (local / "f.txt").write_text("pushed\n", encoding="utf-8")
-            _git(local, "add", ".")
-            _git(local, "commit", "-m", "feat: pushed")
-            merged_oid = _git(local, "rev-parse", "HEAD").stdout.strip()
-            (local / "f.txt").write_text("extra unpushed\n", encoding="utf-8")
-            _git(local, "add", ".")
-            _git(local, "commit", "-m", "feat: unpushed")
-
-            # Push a commit to origin/main from another clone
-            other = root / "other"
-            _git(root, "clone", str(bare), str(other))
-            _git(other, "config", "user.email", "gh@example.com")
-            _git(other, "config", "user.name", "GitHub")
-            _git(other, "config", "commit.gpgsign", "false")
-            (other / "remote.txt").write_text("remote\n", encoding="utf-8")
-            _git(other, "add", ".")
-            _git(other, "commit", "-m", "feat: merged (#16)")
-            _git(other, "push", "origin", "main")
-
-            verified_pr = {
-                "state": "MERGED",
-                "baseRefName": "main",
-                "headRefName": "feat/extra-local",
-                "headRefOid": merged_oid,
-            }
-            res = wm.sync_local_after_merge(verified_pr, wm.make_runner(local))
-            self.assertEqual(res["baseSync"], "diverged_preserved")
-            self.assertEqual(res["localBranchCleanup"], "preserved_local_differs_from_merged_head")
-            self.assertTrue((local / "local-only.txt").exists())
-            # Feature branch must still exist because of unpushed commit
-            chk = _git(local, "show-ref", "--verify", "refs/heads/feat/extra-local", check=False)
-            self.assertEqual(chk.returncode, 0)
-
-    def test_sync_local_handles_secondary_worktree_without_failing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _, local = self._setup_origin_and_clone(root)
-            wt = root / "wt-sec"
-            _git(local, "worktree", "add", "-b", "feat/in-wt", str(wt), "origin/main")
-            try:
-                head_oid = _git(wt, "rev-parse", "HEAD").stdout.strip()
-                verified_pr = {
-                    "state": "MERGED",
-                    "baseRefName": "main",
-                    "headRefName": "feat/in-wt",
-                    "headRefOid": head_oid,
-                }
-                res = wm.sync_local_after_merge(verified_pr, wm.make_runner(wt))
-                self.assertEqual(res["baseSync"], "detached_worktree_synced")
-                self.assertIn(res["localBranchCleanup"], {"deleted_merged", "deleted_verified_squash"})
-            finally:
-                _git(local, "worktree", "remove", "--force", str(wt), check=False)
+        code_e, out_e = self.run_flow(err_runner, FakeClock(), vercel_bin="/usr/bin/vercel")
+        self.assertEqual(code_e, wm.EXIT_CHECKS_FAILED)
+        self.assertEqual(out_e["failedChecks"][0]["vercelStatus"], "Error")
 
 
 if __name__ == "__main__":

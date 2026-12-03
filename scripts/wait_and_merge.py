@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Hardened bounded PR check waiter, optional stale Vercel prober, verified merger, and safe local sync for otto-git."""
+"""Pure, globally-deadlined, identity-locked GitHub PR waiter and merger for otto-git v1.1.0.
+
+Does NOT mutate branches, mark drafts ready, or switch local worktrees.
+Remote branch deletion should be handled by repository settings; local sync/cleanup belongs to Sync & Clean.
+"""
 
 from __future__ import annotations
 
@@ -20,8 +24,13 @@ if sys.version_info < (3, 10):
     raise SystemExit(2)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 VERCEL_TARGET_RE = re.compile(
     r"^https?://vercel\.com/[^/]+/[^/]+/([A-Za-z0-9_]+)(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+VERCEL_SHA_RE = re.compile(
+    r"(?:commit|sha|gitCommitSha)\s*[:=\t ]+([0-9a-fA-F]{40})\b",
     re.IGNORECASE,
 )
 
@@ -35,6 +44,7 @@ EXIT_CHECKS_FAILED = 6
 EXIT_CHECKS_TIMEOUT = 7
 EXIT_MERGE_NOT_COMPLETED = 8
 EXIT_HEAD_CHANGED = 9
+EXIT_TARGET_MISMATCH = 10
 
 PASS_CONCLUSIONS = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 FAIL_CONCLUSIONS = {
@@ -45,6 +55,23 @@ FAIL_CONCLUSIONS = {
     "STARTUP_FAILURE",
     "STALE",
 }
+
+PR_BASE_FIELDS = [
+    "number",
+    "state",
+    "url",
+    "isDraft",
+    "headRefName",
+    "headRefOid",
+    "baseRefName",
+    "mergeable",
+    "mergeStateStatus",
+    "reviewDecision",
+    "statusCheckRollup",
+    "mergedAt",
+    "mergeCommit",
+]
+PR_EXTENDED_FIELDS = PR_BASE_FIELDS + ["mergeQueueEntry", "autoMergeRequest"]
 
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 
@@ -85,18 +112,25 @@ def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
 
-def parse_iso_age_seconds(value: str | None, now_utc: datetime.datetime | None = None) -> float | None:
+def parse_iso_timestamp(value: str | None) -> float:
     if not value:
-        return None
+        return 0.0
     try:
         cleaned = value.replace("Z", "+00:00")
         parsed = datetime.datetime.fromisoformat(cleaned)
     except ValueError:
-        return None
+        return 0.0
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-    reference = now_utc or datetime.datetime.now(datetime.timezone.utc)
-    return max(0.0, (reference - parsed).total_seconds())
+    return parsed.timestamp()
+
+
+def parse_iso_age_seconds(value: str | None, now_utc: datetime.datetime | None = None) -> float | None:
+    ts = parse_iso_timestamp(value)
+    if ts == 0.0:
+        return None
+    ref = (now_utc or datetime.datetime.now(datetime.timezone.utc)).timestamp()
+    return max(0.0, ref - ts)
 
 
 def workspace_has_github_workflows(workspace: Path | None) -> bool:
@@ -108,13 +142,11 @@ def workspace_has_github_workflows(workspace: Path | None) -> bool:
     return any(p.is_file() and p.suffix.lower() in {".yml", ".yaml"} for p in wf_dir.iterdir())
 
 
-def resolve_repo(repo: str | None, run: Runner) -> str:
-    if repo:
-        return repo
-    proc = run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], 15)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(f"failed to determine repository: {proc.stderr.strip() or proc.stdout.strip()}")
-    return proc.stdout.strip()
+def _remaining_timeout(deadline: float, clock_fn: Callable[[], float], cap: int = 20) -> int:
+    rem = deadline - clock_fn()
+    if rem <= 0:
+        raise TimeoutError("global timeout exceeded")
+    return max(1, min(cap, int(rem) if rem >= 1 else 1))
 
 
 def fetch_pr(
@@ -122,55 +154,65 @@ def fetch_pr(
     repo: str,
     run: Runner,
     *,
+    deadline: float,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
     retries: int = 3,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    use_extended_fields: list[bool] | None = None,
 ) -> dict[str, Any]:
-    fields = ",".join(
-        [
-            "number",
-            "state",
-            "url",
-            "isDraft",
-            "headRefName",
-            "headRefOid",
-            "headRepositoryOwner",
-            "baseRefName",
-            "mergeable",
-            "mergeStateStatus",
-            "reviewDecision",
-            "statusCheckRollup",
-            "mergedAt",
-            "mergeCommit",
-        ]
-    )
+    """Fetch PR JSON while strictly honoring the shared global deadline."""
+    ext_flag = use_extended_fields if use_extended_fields is not None else [True]
     last_error = ""
     attempts = max(1, retries)
+
     for attempt in range(attempts):
+        rem = deadline - clock_fn()
+        if rem <= 0:
+            raise TimeoutError("global timeout exceeded while fetching PR")
+        fields = ",".join(PR_EXTENDED_FIELDS if ext_flag[0] else PR_BASE_FIELDS)
+        cmd_timeout = _remaining_timeout(deadline, clock_fn, cap=20)
         try:
-            proc = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", fields], 20)
+            proc = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", fields], cmd_timeout)
         except subprocess.TimeoutExpired:
             last_error = "gh pr view timed out"
-            if attempt + 1 < attempts:
-                sleep_fn(min(2.0 * (attempt + 1), 5.0))
-                continue
-            raise RuntimeError(last_error)
-
-        if proc.returncode == 0 and proc.stdout.strip():
-            try:
-                return json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
-                last_error = f"invalid JSON from gh pr view: {exc}"
         else:
-            last_error = (proc.stderr or proc.stdout).strip() or f"gh pr view exited {proc.returncode}"
-            lowered = last_error.lower()
-            # Do not retry deterministic auth / not-found errors
-            if any(tok in lowered for tok in ("could not resolve", "not found", "not logged in", "authentication", "404")):
-                raise RuntimeError(f"gh pr view failed: {last_error}")
+            if proc.returncode == 0 and proc.stdout.strip():
+                try:
+                    return json.loads(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    last_error = f"invalid JSON from gh pr view: {exc}"
+            else:
+                last_error = (proc.stderr or proc.stdout).strip() or f"gh pr view exited {proc.returncode}"
+                lowered = last_error.lower()
+                # Fallback gracefully if older GHES lacks mergeQueueEntry / autoMergeRequest
+                if ext_flag[0] and any(tok in lowered for tok in ("unknown json field", "mergequeueentry", "automergerequest")):
+                    ext_flag[0] = False
+                    continue
+                if any(tok in lowered for tok in ("could not resolve", "not found", "not logged in", "authentication", "404")):
+                    raise RuntimeError(f"gh pr view failed: {last_error}")
 
         if attempt + 1 < attempts:
-            sleep_fn(min(2.0 * (attempt + 1), 5.0))
+            wait_s = min(2.0 * (attempt + 1), 5.0, max(0.0, deadline - clock_fn()))
+            if wait_s <= 0:
+                raise TimeoutError(f"global timeout exceeded after gh pr view failure: {last_error}")
+            sleep_fn(wait_s)
 
     raise RuntimeError(f"gh pr view failed after {attempts} attempts: {last_error}")
+
+
+def _check_source_key(item: dict[str, Any], kind: str, name: str) -> tuple[str, str, str]:
+    """Scope deduplication by (kind, name, workflow_or_url_origin) so distinct apps never collide."""
+    workflow = (item.get("workflowName") or "").strip().lower()
+    if workflow:
+        return (kind, name.lower(), f"wf:{workflow}")
+    raw_url = (item.get("detailsUrl") or item.get("targetUrl") or item.get("url") or "").strip()
+    if raw_url:
+        parsed = urllib.parse.urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        # Keep GitHub Actions workflow/check suite prefix distinct from external apps
+        if host:
+            return (kind, name.lower(), f"host:{host}")
+    return (kind, name.lower(), "")
 
 
 def classify_checks(
@@ -178,17 +220,37 @@ def classify_checks(
     *,
     ignore_checks: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Classify checks, keeping only the latest attempt per (kind, name, source) for reruns."""
+    ignored_lower = {name.strip().lower() for name in (ignore_checks or set()) if name.strip()}
+    latest_by_key: dict[tuple[str, str, str], tuple[float, int, dict[str, Any]]] = {}
+
+    for idx, item in enumerate(rollup or []):
+        kind_raw = item.get("__typename")
+        is_status = kind_raw == "StatusContext" or ("context" in item and "name" not in item)
+        kind = "StatusContext" if is_status else "CheckRun"
+        name = (item.get("context") if is_status else item.get("name")) or ("status" if is_status else "check")
+        if name.lower() in ignored_lower:
+            continue
+
+        ts = max(
+            parse_iso_timestamp(item.get("completedAt")),
+            parse_iso_timestamp(item.get("startedAt")),
+            parse_iso_timestamp(item.get("createdAt")),
+        )
+        key = _check_source_key(item, kind, name)
+        prev = latest_by_key.get(key)
+        # Keep newer timestamp; on tie/missing timestamp keep later list element
+        if prev is None or (ts, idx) >= (prev[0], prev[1]):
+            latest_by_key[key] = (ts, idx, item)
+
     passed: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    ignored_lower = {name.strip().lower() for name in (ignore_checks or set()) if name.strip()}
 
-    for item in rollup or []:
-        kind = item.get("__typename")
-        if kind == "StatusContext" or ("context" in item and "name" not in item):
+    for _, _, item in sorted(latest_by_key.values(), key=lambda x: x[1]):
+        kind_raw = item.get("__typename")
+        if kind_raw == "StatusContext" or ("context" in item and "name" not in item):
             name = item.get("context") or "status"
-            if name.lower() in ignored_lower:
-                continue
             state = (item.get("state") or "").upper()
             entry = {
                 "kind": "StatusContext",
@@ -205,8 +267,6 @@ def classify_checks(
                 failed.append(entry)
         else:
             name = item.get("name") or "check"
-            if name.lower() in ignored_lower:
-                continue
             status = (item.get("status") or "").upper()
             conclusion = (item.get("conclusion") or "").upper()
             entry = {
@@ -250,11 +310,14 @@ def extract_vercel_deployment_ref(url: str) -> str | None:
     return None
 
 
-def probe_vercel_status(
+def probe_vercel_deployment(
     url: str,
     run: Runner,
+    *,
+    timeout: int = 15,
     vercel_bin: str | None = None,
-) -> str | None:
+) -> dict[str, Any] | None:
+    """Inspect a Vercel deployment; requires exit code 0 and extracts both status and commit SHA if present."""
     binary = vercel_bin if vercel_bin is not None else shutil.which("vercel")
     if not binary:
         return None
@@ -262,150 +325,23 @@ def probe_vercel_status(
     if not ref:
         return None
     try:
-        proc = run([binary, "inspect", ref], 15)
+        proc = run([binary, "inspect", ref], max(1, timeout))
     except subprocess.TimeoutExpired:
-        return None
+        return {"ref": ref, "status": "PROBE_TIMEOUT", "commitSha": None}
+    if proc.returncode != 0:
+        return {"ref": ref, "status": "PROBE_ERROR", "commitSha": None, "returncode": proc.returncode}
     output = strip_ansi(f"{proc.stdout}\n{proc.stderr}")
-    match = re.search(
+    status_m = re.search(
         r"^\s*status\s+(?:●\s*)?(Ready|Error|Canceled|Building|Queued|Initializing)\b",
         output,
         re.IGNORECASE | re.MULTILINE,
     )
-    if not match:
-        return None
-    return match.group(1).capitalize()
-
-
-def delete_remote_branch_if_same_repo(pr_data: dict[str, Any], repo: str, run: Runner) -> tuple[bool, str]:
-    head_ref = pr_data.get("headRefName") or ""
-    base_ref = pr_data.get("baseRefName") or ""
-    if not head_ref or head_ref == base_ref:
-        return False, "skipped_invalid_or_base_ref"
-    owner = repo.split("/", 1)[0]
-    head_owner = (pr_data.get("headRepositoryOwner") or {}).get("login")
-    if head_owner and head_owner.lower() != owner.lower():
-        return False, "skipped_fork_branch"
-    encoded_ref = urllib.parse.quote(head_ref, safe="/")
-    proc = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{encoded_ref}"], 15)
-    if proc.returncode == 0:
-        return True, "deleted"
-    detail = f"{proc.stderr}\n{proc.stdout}".lower()
-    if any(tok in detail for tok in ("reference does not exist", "404", "422", "not found")):
-        return True, "already_deleted"
-    return False, (proc.stderr or proc.stdout).strip() or "delete_failed"
-
-
-def _parse_worktree_branches(porcelain: str, current_root: str) -> set[str]:
-    """Return branch short names checked out in OTHER worktrees."""
-    other_branches: set[str] = set()
-    norm_current = str(Path(current_root).resolve()).lower() if current_root else ""
-    cur_path = ""
-    cur_branch = ""
-    for line in porcelain.splitlines() + [""]:
-        if not line.strip():
-            if cur_path and cur_branch:
-                try:
-                    norm_path = str(Path(cur_path).resolve()).lower()
-                except OSError:
-                    norm_path = cur_path.lower()
-                if norm_path != norm_current:
-                    other_branches.add(cur_branch)
-            cur_path = ""
-            cur_branch = ""
-            continue
-        if line.startswith("worktree "):
-            cur_path = line[len("worktree "):].strip()
-        elif line.startswith("branch "):
-            ref = line[len("branch "):].strip()
-            cur_branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-    return other_branches
-
-
-def sync_local_after_merge(
-    verified_pr: dict[str, Any],
-    run: Runner,
-    *,
-    remote: str = "origin",
-) -> dict[str, Any]:
-    """Cross-platform, worktree-aware, non-destructive local return to base branch after verified MERGED."""
-    base_branch = verified_pr.get("baseRefName") or "main"
-    head_branch = verified_pr.get("headRefName") or ""
-    merged_head_oid = verified_pr.get("headRefOid") or ""
-    result: dict[str, Any] = {
-        "baseBranch": base_branch,
-        "baseSync": "skipped",
-        "localBranchCleanup": "skipped",
+    sha_m = VERCEL_SHA_RE.search(output)
+    return {
+        "ref": ref,
+        "status": status_m.group(1).capitalize() if status_m else "UNKNOWN",
+        "commitSha": sha_m.group(1).lower() if sha_m else None,
     }
-
-    top_proc = run(["git", "rev-parse", "--show-toplevel"], 10)
-    if top_proc.returncode != 0 or not top_proc.stdout.strip():
-        result["baseSync"] = "not_a_git_repo"
-        return result
-    current_root = top_proc.stdout.strip()
-
-    fetch_proc = run(["git", "fetch", "--prune", remote, base_branch], 30)
-    if fetch_proc.returncode != 0:
-        result["baseSync"] = "fetch_failed"
-        result["detail"] = (fetch_proc.stderr or fetch_proc.stdout).strip()
-        return result
-
-    wt_proc = run(["git", "worktree", "list", "--porcelain"], 10)
-    other_wt_branches = _parse_worktree_branches(wt_proc.stdout, current_root) if wt_proc.returncode == 0 else set()
-
-    remote_base_ref = f"{remote}/{base_branch}"
-    if base_branch in other_wt_branches:
-        det_proc = run(["git", "checkout", "--detach", remote_base_ref], 15)
-        result["baseSync"] = "detached_worktree_synced" if det_proc.returncode == 0 else "checkout_failed"
-    else:
-        co_proc = run(["git", "checkout", base_branch], 15)
-        if co_proc.returncode != 0:
-            det_proc = run(["git", "checkout", "--detach", remote_base_ref], 15)
-            result["baseSync"] = "detached_fallback" if det_proc.returncode == 0 else "checkout_failed"
-        else:
-            anc = run(["git", "merge-base", "--is-ancestor", "HEAD", remote_base_ref], 10)
-            if anc.returncode == 0:
-                ff = run(["git", "merge", "--ff-only", remote_base_ref], 15)
-                result["baseSync"] = "fast_forwarded" if ff.returncode == 0 else "ff_failed"
-            else:
-                # Never overwrite diverged local commits on base branch
-                result["baseSync"] = "diverged_preserved"
-
-    head_sha_proc = run(["git", "rev-parse", "--short=12", "HEAD"], 10)
-    if head_sha_proc.returncode == 0 and head_sha_proc.stdout.strip():
-        result["localHead"] = head_sha_proc.stdout.strip()
-
-    # Safe local head branch cleanup
-    if not head_branch or head_branch == base_branch:
-        result["localBranchCleanup"] = "not_applicable"
-        return result
-    if head_branch in other_wt_branches:
-        result["localBranchCleanup"] = "checked_out_elsewhere"
-        return result
-
-    local_ref_proc = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{head_branch}"], 10)
-    if local_ref_proc.returncode != 0 or not local_ref_proc.stdout.strip():
-        result["localBranchCleanup"] = "not_present"
-        return result
-    local_head_oid = local_ref_proc.stdout.strip()
-
-    # First try safe -d (succeeds for normal merge / rebase merge)
-    del_safe = run(["git", "branch", "-d", head_branch], 10)
-    if del_safe.returncode == 0:
-        result["localBranchCleanup"] = "deleted_merged"
-        return result
-
-    # For verified squash merge: only delete if local tip == exact merged PR headRefOid (zero unpushed commits)
-    if (
-        (verified_pr.get("state") or "").upper() == "MERGED"
-        and len(merged_head_oid) >= 7
-        and (local_head_oid == merged_head_oid or local_head_oid.startswith(merged_head_oid))
-    ):
-        del_verified = run(["git", "branch", "-D", head_branch], 10)
-        result["localBranchCleanup"] = "deleted_verified_squash" if del_verified.returncode == 0 else "delete_failed"
-    else:
-        result["localBranchCleanup"] = "preserved_local_differs_from_merged_head"
-
-    return result
 
 
 def emit(payload: dict[str, Any], code: int) -> int:
@@ -415,18 +351,20 @@ def emit(payload: dict[str, Any], code: int) -> int:
 
 def wait_and_merge(
     pr: str,
-    repo: str | None = None,
+    *,
+    repo: str,
+    expected_base: str,
+    expected_head: str,
     strategy: str = "squash",
     timeout: int = 240,
     interval: int = 8,
     settle_grace: int = 0,
     stale_grace: int = 30,
     probe_vercel: str = "auto",
-    expected_head: str | None = None,
+    allow_vercel_bypass: bool = False,
+    require_checks: set[str] | None = None,
     ignore_checks: set[str] | None = None,
     dry_run: bool = False,
-    sync_local: bool = False,
-    remote: str = "origin",
     run: Runner = default_runner,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
@@ -434,90 +372,151 @@ def wait_and_merge(
     vercel_bin: str | None = None,
     max_fetch_retries: int = 3,
 ) -> int:
-    target_repo = resolve_repo(repo, run)
+    clean_repo = (repo or "").strip()
+    clean_base = (expected_base or "").strip()
+    clean_head = (expected_head or "").strip().lower()
+
+    if not clean_repo or "/" not in clean_repo:
+        return emit({"status": "ERROR", "detail": "--repo must be [host/]owner/repo"}, EXIT_ERROR)
+    if not clean_base:
+        return emit({"status": "ERROR", "detail": "--expected-base is required"}, EXIT_ERROR)
+    if not FULL_SHA_RE.match(clean_head):
+        return emit(
+            {"status": "ERROR", "detail": "--expected-head must be a full 40-character commit SHA"},
+            EXIT_ERROR,
+        )
+
+    required_lower = {c.strip().lower() for c in (require_checks or set()) if c.strip()}
     start = clock_fn()
-    marked_ready = False
+    deadline = start + float(max(1, timeout))
     bypass_reason: str | None = None
+    vercel_diagnostics: list[dict[str, Any]] = []
+    ext_fields_flag = [True]
     snapshot: dict[str, Any] = {}
-    pinned_head = (expected_head or "").strip()
 
     while True:
-        snapshot = fetch_pr(pr, target_repo, run, retries=max_fetch_retries, sleep_fn=sleep_fn)
+        try:
+            snapshot = fetch_pr(
+                pr,
+                clean_repo,
+                run,
+                deadline=deadline,
+                clock_fn=clock_fn,
+                sleep_fn=sleep_fn,
+                retries=max_fetch_retries,
+                use_extended_fields=ext_fields_flag,
+            )
+        except TimeoutError as exc:
+            return emit(
+                {
+                    "status": "CHECKS_TIMEOUT",
+                    "repository": clean_repo,
+                    "pr": pr,
+                    "detail": str(exc),
+                    "elapsedSeconds": round(clock_fn() - start, 1),
+                },
+                EXIT_CHECKS_TIMEOUT,
+            )
+
         state = (snapshot.get("state") or "").upper()
         pr_url = snapshot.get("url") or ""
-        current_head = (snapshot.get("headRefOid") or "").strip()
+        actual_base = (snapshot.get("baseRefName") or "").strip()
+        actual_head = (snapshot.get("headRefOid") or "").strip().lower()
+
+        # Identity checks run FIRST (even before MERGED / dry-run)
+        if actual_base != clean_base:
+            return emit(
+                {
+                    "status": "TARGET_MISMATCH",
+                    "repository": clean_repo,
+                    "number": snapshot.get("number"),
+                    "expectedBase": clean_base,
+                    "actualBase": actual_base,
+                    "url": pr_url,
+                },
+                EXIT_TARGET_MISMATCH,
+            )
+
+        if not FULL_SHA_RE.match(actual_head) or actual_head != clean_head:
+            return emit(
+                {
+                    "status": "HEAD_CHANGED",
+                    "repository": clean_repo,
+                    "number": snapshot.get("number"),
+                    "expectedHeadOid": clean_head,
+                    "actualHeadOid": actual_head,
+                    "url": pr_url,
+                    "detail": "PR headRefOid is missing or does not match verified --expected-head.",
+                },
+                EXIT_HEAD_CHANGED,
+            )
 
         if state == "MERGED":
-            branch_deleted, delete_note = delete_remote_branch_if_same_repo(snapshot, target_repo, run)
-            payload: dict[str, Any] = {
-                "status": "MERGED",
-                "repository": target_repo,
-                "number": snapshot.get("number"),
-                "url": pr_url,
-                "headRefName": snapshot.get("headRefName"),
-                "baseRefName": snapshot.get("baseRefName"),
-                "mergeCommit": (snapshot.get("mergeCommit") or {}).get("oid"),
-                "mergedAt": snapshot.get("mergedAt"),
-                "remoteBranchDeleted": branch_deleted,
-                "remoteBranchDeleteNote": delete_note,
-            }
-            if sync_local:
-                payload["localSync"] = sync_local_after_merge(snapshot, run, remote=remote)
-            return emit(payload, EXIT_MERGED)
+            return emit(
+                {
+                    "status": "MERGED",
+                    "alreadyMerged": True,
+                    "repository": clean_repo,
+                    "number": snapshot.get("number"),
+                    "url": pr_url,
+                    "headRefName": snapshot.get("headRefName"),
+                    "headRefOid": actual_head,
+                    "baseRefName": actual_base,
+                    "mergeCommit": (snapshot.get("mergeCommit") or {}).get("oid"),
+                    "mergedAt": snapshot.get("mergedAt"),
+                },
+                EXIT_MERGED,
+            )
 
         if state == "CLOSED":
             return emit(
                 {
                     "status": "CLOSED",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "url": pr_url,
                 },
                 EXIT_CLOSED,
             )
 
-        if not pinned_head and current_head:
-            pinned_head = current_head
-        elif pinned_head and current_head and not current_head.startswith(pinned_head) and not pinned_head.startswith(current_head):
+        if snapshot.get("isDraft"):
             return emit(
                 {
-                    "status": "HEAD_CHANGED",
-                    "repository": target_repo,
+                    "status": "EXTERNAL_BLOCKER",
+                    "reason": "pr_is_draft",
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "url": pr_url,
-                    "expectedHeadOid": pinned_head,
-                    "actualHeadOid": current_head,
-                    "detail": "PR head commit changed during wait; re-verify before merging.",
+                    "detail": "PR is still a draft; mark it ready explicitly before merging.",
                 },
-                EXIT_HEAD_CHANGED,
+                EXIT_EXTERNAL_BLOCKER,
             )
-
-        if snapshot.get("isDraft") and not marked_ready:
-            ready_proc = run(["gh", "pr", "ready", str(pr), "--repo", target_repo], 15)
-            if ready_proc.returncode != 0:
-                return emit(
-                    {
-                        "status": "EXTERNAL_BLOCKER",
-                        "reason": "draft_cannot_be_marked_ready",
-                        "detail": ready_proc.stderr.strip() or ready_proc.stdout.strip(),
-                        "url": pr_url,
-                    },
-                    EXIT_EXTERNAL_BLOCKER,
-                )
-            marked_ready = True
-            snapshot = fetch_pr(pr, target_repo, run, retries=max_fetch_retries, sleep_fn=sleep_fn)
 
         mergeable = (snapshot.get("mergeable") or "").upper()
         merge_state = (snapshot.get("mergeStateStatus") or "").upper()
         review_decision = (snapshot.get("reviewDecision") or "").upper()
+        in_queue = bool(snapshot.get("mergeQueueEntry"))
+        auto_merge = bool(snapshot.get("autoMergeRequest"))
+
+        if in_queue:
+            return emit(
+                {
+                    "status": "QUEUED",
+                    "repository": clean_repo,
+                    "number": snapshot.get("number"),
+                    "url": pr_url,
+                    "mergeQueueEntry": snapshot.get("mergeQueueEntry"),
+                },
+                EXIT_MERGE_NOT_COMPLETED,
+            )
 
         if mergeable == "CONFLICTING" or merge_state == "DIRTY":
             return emit(
                 {
                     "status": "CONFLICT",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
-                    "baseRefName": snapshot.get("baseRefName"),
+                    "baseRefName": actual_base,
                     "headRefName": snapshot.get("headRefName"),
                     "url": pr_url,
                 },
@@ -528,9 +527,9 @@ def wait_and_merge(
             return emit(
                 {
                     "status": "BEHIND",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
-                    "baseRefName": snapshot.get("baseRefName"),
+                    "baseRefName": actual_base,
                     "headRefName": snapshot.get("headRefName"),
                     "url": pr_url,
                 },
@@ -544,7 +543,7 @@ def wait_and_merge(
                 {
                     "status": "EXTERNAL_BLOCKER",
                     "reason": review_decision.lower(),
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "url": pr_url,
                 },
@@ -560,7 +559,7 @@ def wait_and_merge(
             return emit(
                 {
                     "status": "CHECKS_FAILED",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "url": pr_url,
                     "failedChecks": failed,
@@ -569,21 +568,36 @@ def wait_and_merge(
             )
 
         elapsed = clock_fn() - start
+        remaining = deadline - clock_fn()
+        passed_names = {c["name"].lower() for c in passed}
+        missing_required = sorted(required_lower - passed_names)
 
-        if not pending:
-            # Prevent race condition where CI check runs have not yet registered right after push
-            if (
-                not passed
-                and settle_grace > 0
-                and elapsed < settle_grace
-                and merge_state != "BLOCKED"
-            ):
-                sleep_fn(min(3.0, max(0.5, settle_grace - elapsed)))
-                continue
+        if not pending and not missing_required:
+            # Even if 1 fast check already passed, honor settle_grace when expected checks aren't explicitly pinned
+            if not required_lower and settle_grace > 0 and elapsed < settle_grace and merge_state != "BLOCKED":
+                wait_s = min(3.0, settle_grace - elapsed, max(0.0, remaining))
+                if wait_s > 0:
+                    sleep_fn(wait_s)
+                    continue
 
-            if mergeable == "UNKNOWN" and elapsed < timeout:
-                sleep_fn(min(3.0, max(0.5, timeout - elapsed)))
-                continue
+            if mergeable == "UNKNOWN":
+                if remaining > 0:
+                    sleep_fn(min(3.0, remaining))
+                if (deadline - clock_fn()) > 0:
+                    continue
+                return emit(
+                    {
+                        "status": "CHECKS_TIMEOUT",
+                        "reason": "mergeable_unknown_timeout",
+                        "repository": clean_repo,
+                        "number": snapshot.get("number"),
+                        "url": pr_url,
+                        "elapsedSeconds": round(clock_fn() - start, 1),
+                        "mergeable": mergeable,
+                        "mergeStateStatus": merge_state,
+                    },
+                    EXIT_CHECKS_TIMEOUT,
+                )
 
             if merge_state == "BLOCKED":
                 return emit(
@@ -598,12 +612,12 @@ def wait_and_merge(
                 )
             break
 
-        # Optional stale Vercel webhook verification (only when enabled and all pending checks are Vercel)
+        # Optional Vercel diagnostic probe (fails fast on verified Error; only bypasses if explicitly opted-in + SHA matches)
         vercel_enabled = probe_vercel in {"auto", "on"}
         if (
             vercel_enabled
-            and mergeable == "MERGEABLE"
-            and merge_state != "BLOCKED"
+            and not missing_required
+            and pending
             and all(is_vercel_status(item) for item in pending)
         ):
             now_utc = now_utc_fn() if now_utc_fn else datetime.datetime.now(datetime.timezone.utc)
@@ -612,68 +626,120 @@ def wait_and_merge(
                 default=0.0,
             )
             if elapsed >= stale_grace or oldest_age >= 60.0:
-                effective_vercel_bin = vercel_bin if vercel_bin is not None else shutil.which("vercel")
-                if effective_vercel_bin:
-                    vercel_states = [
-                        probe_vercel_status(item.get("url") or "", run, vercel_bin=effective_vercel_bin)
+                effective_bin = vercel_bin if vercel_bin is not None else shutil.which("vercel")
+                if effective_bin and (deadline - clock_fn()) > 1.0:
+                    probe_timeout = _remaining_timeout(deadline, clock_fn, cap=15)
+                    probed = [
+                        (item, probe_vercel_deployment(item.get("url") or "", run, timeout=probe_timeout, vercel_bin=effective_bin))
                         for item in pending
                     ]
+                    vercel_diagnostics = [
+                        {"check": item["name"], **(info or {"status": "UNAVAILABLE"})}
+                        for item, info in probed
+                    ]
                     failed_vercel = [
-                        {**item, "vercelStatus": v_state}
-                        for item, v_state in zip(pending, vercel_states)
-                        if v_state in {"Error", "Canceled"}
+                        {**item, "vercelStatus": info["status"], "vercelCommitSha": info.get("commitSha")}
+                        for item, info in probed
+                        if info and info.get("status") in {"Error", "Canceled"}
                     ]
                     if failed_vercel:
                         return emit(
                             {
                                 "status": "CHECKS_FAILED",
-                                "repository": target_repo,
+                                "repository": clean_repo,
                                 "number": snapshot.get("number"),
                                 "url": pr_url,
                                 "failedChecks": failed_vercel,
                             },
                             EXIT_CHECKS_FAILED,
                         )
-                    if vercel_states and all(v_state == "Ready" for v_state in vercel_states):
-                        bypass_reason = "vercel_ready_webhook_stale"
+                    if (
+                        allow_vercel_bypass
+                        and mergeable == "MERGEABLE"
+                        and merge_state != "BLOCKED"
+                        and probed
+                        and all(
+                            info is not None
+                            and info.get("status") == "Ready"
+                            and info.get("commitSha") == clean_head
+                            for _, info in probed
+                        )
+                    ):
+                        bypass_reason = "vercel_ready_sha_verified_bypass"
                         break
 
-        if elapsed >= timeout:
-            return emit(
-                {
-                    "status": "CHECKS_TIMEOUT",
-                    "repository": target_repo,
-                    "number": snapshot.get("number"),
-                    "url": pr_url,
-                    "elapsedSeconds": round(elapsed, 1),
-                    "mergeable": mergeable,
-                    "mergeStateStatus": merge_state,
-                    "pendingChecks": pending,
-                    "passedCount": len(passed),
-                },
-                EXIT_CHECKS_TIMEOUT,
-            )
+        remaining = deadline - clock_fn()
+        if remaining > 0:
+            sleep_fn(min(float(interval), remaining))
+            remaining = deadline - clock_fn()
 
-        sleep_fn(min(float(interval), max(0.5, timeout - elapsed)))
+        if remaining <= 0:
+            payload: dict[str, Any] = {
+                "status": "CHECKS_TIMEOUT",
+                "repository": clean_repo,
+                "number": snapshot.get("number"),
+                "url": pr_url,
+                "elapsedSeconds": round(clock_fn() - start, 1),
+                "mergeable": mergeable,
+                "mergeStateStatus": merge_state,
+                "pendingChecks": pending,
+                "missingRequiredChecks": missing_required,
+                "passedCount": len(passed),
+                "autoMergeEnabled": auto_merge,
+            }
+            if vercel_diagnostics:
+                payload["vercelDiagnostics"] = vercel_diagnostics
+            return emit(payload, EXIT_CHECKS_TIMEOUT)
 
     if dry_run:
         return emit(
             {
                 "status": "READY_TO_MERGE",
-                "repository": target_repo,
+                "repository": clean_repo,
                 "number": snapshot.get("number"),
                 "url": snapshot.get("url"),
-                "headRefOid": pinned_head or snapshot.get("headRefOid"),
+                "baseRefName": clean_base,
+                "headRefOid": clean_head,
                 "bypassReason": bypass_reason,
+                "vercelDiagnostics": vercel_diagnostics or None,
             },
             EXIT_MERGED,
         )
 
-    merge_cmd = ["gh", "pr", "merge", str(pr), "--repo", target_repo, f"--{strategy}"]
-    if pinned_head:
-        merge_cmd.extend(["--match-head-commit", pinned_head])
+    if (deadline - clock_fn()) <= 0:
+        return emit(
+            {
+                "status": "CHECKS_TIMEOUT",
+                "reason": "deadline_exhausted_before_merge",
+                "repository": clean_repo,
+                "number": snapshot.get("number"),
+                "url": snapshot.get("url"),
+                "elapsedSeconds": round(clock_fn() - start, 1),
+            },
+            EXIT_CHECKS_TIMEOUT,
+        )
 
-    merge_proc = run(merge_cmd, 30)
+    merge_timeout = _remaining_timeout(deadline, clock_fn, cap=30)
+    merge_cmd = [
+        "gh", "pr", "merge", str(pr),
+        "--repo", clean_repo,
+        f"--{strategy}",
+        "--match-head-commit", clean_head,
+    ]
+    try:
+        merge_proc = run(merge_cmd, merge_timeout)
+    except subprocess.TimeoutExpired:
+        return emit(
+            {
+                "status": "MERGE_NOT_COMPLETED",
+                "repository": clean_repo,
+                "number": snapshot.get("number"),
+                "detail": "gh pr merge timed out; inspect remote PR state before retrying",
+                "url": snapshot.get("url"),
+            },
+            EXIT_MERGE_NOT_COMPLETED,
+        )
+
     if merge_proc.returncode != 0:
         detail = (merge_proc.stderr or merge_proc.stdout).strip()
         lowered = detail.lower()
@@ -681,9 +747,9 @@ def wait_and_merge(
             return emit(
                 {
                     "status": "HEAD_CHANGED",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
-                    "expectedHeadOid": pinned_head,
+                    "expectedHeadOid": clean_head,
                     "detail": detail,
                     "url": snapshot.get("url"),
                 },
@@ -693,7 +759,7 @@ def wait_and_merge(
             return emit(
                 {
                     "status": "BEHIND",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "detail": detail,
                     "url": snapshot.get("url"),
@@ -704,7 +770,7 @@ def wait_and_merge(
             return emit(
                 {
                     "status": "CONFLICT",
-                    "repository": target_repo,
+                    "repository": clean_repo,
                     "number": snapshot.get("number"),
                     "detail": detail,
                     "url": snapshot.get("url"),
@@ -724,7 +790,7 @@ def wait_and_merge(
         return emit(
             {
                 "status": "MERGE_NOT_COMPLETED",
-                "repository": target_repo,
+                "repository": clean_repo,
                 "number": snapshot.get("number"),
                 "detail": detail,
                 "url": snapshot.get("url"),
@@ -732,110 +798,114 @@ def wait_and_merge(
             EXIT_MERGE_NOT_COMPLETED,
         )
 
-    verify_deadline = clock_fn() + 30.0
+    # Verify terminal state within the SAME shared global deadline (capped at 30s)
+    verify_deadline = min(deadline, clock_fn() + 30.0)
     verified = snapshot
     while True:
-        verified = fetch_pr(pr, target_repo, run, retries=max_fetch_retries, sleep_fn=sleep_fn)
-        if (verified.get("state") or "").upper() == "MERGED":
+        try:
+            verified = fetch_pr(
+                pr,
+                clean_repo,
+                run,
+                deadline=verify_deadline,
+                clock_fn=clock_fn,
+                sleep_fn=sleep_fn,
+                retries=max_fetch_retries,
+                use_extended_fields=ext_fields_flag,
+            )
+        except TimeoutError:
             break
-        if clock_fn() >= verify_deadline:
+
+        v_state = (verified.get("state") or "").upper()
+        if v_state == "MERGED":
             return emit(
                 {
-                    "status": "MERGE_NOT_COMPLETED",
-                    "repository": target_repo,
+                    "status": "MERGED",
+                    "repository": clean_repo,
                     "number": verified.get("number"),
-                    "state": verified.get("state"),
                     "url": verified.get("url"),
-                    "detail": "gh pr merge returned 0 but PR state is not MERGED",
+                    "headRefName": verified.get("headRefName"),
+                    "headRefOid": verified.get("headRefOid"),
+                    "baseRefName": verified.get("baseRefName"),
+                    "mergeCommit": (verified.get("mergeCommit") or {}).get("oid"),
+                    "mergedAt": verified.get("mergedAt"),
+                    "bypassReason": bypass_reason,
+                },
+                EXIT_MERGED,
+            )
+
+        if verified.get("mergeQueueEntry"):
+            return emit(
+                {
+                    "status": "QUEUED",
+                    "repository": clean_repo,
+                    "number": verified.get("number"),
+                    "state": v_state,
+                    "url": verified.get("url"),
+                    "mergeQueueEntry": verified.get("mergeQueueEntry"),
                 },
                 EXIT_MERGE_NOT_COMPLETED,
             )
-        sleep_fn(2.0)
 
-    branch_deleted, delete_note = delete_remote_branch_if_same_repo(verified, target_repo, run)
-    payload = {
-        "status": "MERGED",
-        "repository": target_repo,
-        "number": verified.get("number"),
-        "url": verified.get("url"),
-        "headRefName": verified.get("headRefName"),
-        "headRefOid": verified.get("headRefOid"),
-        "baseRefName": verified.get("baseRefName"),
-        "mergeCommit": (verified.get("mergeCommit") or {}).get("oid"),
-        "mergedAt": verified.get("mergedAt"),
-        "remoteBranchDeleted": branch_deleted,
-        "remoteBranchDeleteNote": delete_note,
-        "bypassReason": bypass_reason,
-    }
-    if sync_local:
-        payload["localSync"] = sync_local_after_merge(verified, run, remote=remote)
-    return emit(payload, EXIT_MERGED)
+        if verified.get("autoMergeRequest"):
+            return emit(
+                {
+                    "status": "AUTO_MERGE_ENABLED",
+                    "repository": clean_repo,
+                    "number": verified.get("number"),
+                    "state": v_state,
+                    "url": verified.get("url"),
+                    "autoMergeRequest": verified.get("autoMergeRequest"),
+                },
+                EXIT_MERGE_NOT_COMPLETED,
+            )
+
+        rem = verify_deadline - clock_fn()
+        if rem <= 0:
+            break
+        sleep_fn(min(2.0, rem))
+
+    return emit(
+        {
+            "status": "MERGE_NOT_COMPLETED",
+            "repository": clean_repo,
+            "number": verified.get("number"),
+            "state": verified.get("state"),
+            "url": verified.get("url"),
+            "detail": "gh pr merge returned 0 but PR state is not MERGED within deadline",
+        },
+        EXIT_MERGE_NOT_COMPLETED,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Wait for PR checks with a hard timeout, head-commit lock, optional Vercel probe, verified merge, and safe local sync."
+        description="Identity-locked, globally-deadlined GitHub PR waiter and merger (no branch deletion or local checkout)."
     )
-    parser.add_argument("pr", help="PR number, branch name, or URL")
-    parser.add_argument("--workspace", default=".", help="Target repository directory (default: current directory)")
-    parser.add_argument("--repo", help="GitHub repository in owner/repo format")
-    parser.add_argument(
-        "--strategy",
-        choices=("squash", "merge", "rebase"),
-        default="squash",
-        help="Merge strategy (default: squash)",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=int,
-        default=240,
-        help="Maximum seconds to wait for pending checks before exiting (default: 240)",
-    )
-    parser.add_argument(
-        "--interval",
-        type=int,
-        default=8,
-        help="Polling interval in seconds (default: 8)",
-    )
+    parser.add_argument("pr", help="PR number or URL")
+    parser.add_argument("--workspace", default=".", help="Workspace directory (used only for workflow detection & cwd)")
+    parser.add_argument("--repo", required=True, help="Required host-qualified repository ([host/]owner/repo)")
+    parser.add_argument("--expected-base", required=True, help="Required expected PR base branch name")
+    parser.add_argument("--expected-head", required=True, help="Required verified full 40-char PR head commit SHA")
+    parser.add_argument("--strategy", choices=("squash", "merge", "rebase"), default="squash", help="Merge strategy (default: squash)")
+    parser.add_argument("--timeout", type=int, default=240, help="Global hard deadline in seconds across all retries/polls/merge (default: 240)")
+    parser.add_argument("--interval", type=int, default=8, help="Polling interval in seconds (default: 8)")
     parser.add_argument(
         "--settle-grace",
         type=int,
         default=None,
-        help="Seconds to wait when 0 checks appear right after push (default: 10 if .github/workflows exists, else 0)",
+        help="Seconds to wait for late-registering CI checks when --require-check is not set (default: 10 if .github/workflows exists, else 0)",
     )
+    parser.add_argument("--stale-grace", type=int, default=30, help="Seconds before running optional Vercel diagnostic probe (default: 30)")
+    parser.add_argument("--probe-vercel", choices=("auto", "on", "off"), default="auto", help="Optional Vercel CLI diagnostic probe (default: auto)")
     parser.add_argument(
-        "--stale-grace",
-        type=int,
-        default=30,
-        help="Seconds before probing Vercel CLI for a pending Vercel Commit Status (default: 30)",
-    )
-    parser.add_argument(
-        "--probe-vercel",
-        choices=("auto", "on", "off"),
-        default="auto",
-        help="Optional stale Vercel webhook probing mode (default: auto, only active when vercel CLI is installed)",
-    )
-    parser.add_argument(
-        "--expected-head",
-        help="Optional expected PR head commit SHA to lock against mid-wait pushes",
-    )
-    parser.add_argument(
-        "--ignore-check",
-        action="append",
-        default=[],
-        help="Optional non-required check name to ignore (repeatable; use only with explicit authorization)",
-    )
-    parser.add_argument(
-        "--dry-run",
+        "--allow-vercel-bypass",
         action="store_true",
-        help="Verify readiness without executing gh pr merge",
+        help="Explicit opt-in: allow bypassing stale Vercel PENDING status ONLY when vercel inspect reports Ready AND commit SHA matches --expected-head",
     )
-    parser.add_argument(
-        "--sync-local",
-        action="store_true",
-        help="After verifying MERGED, safely return local repo/worktree to base branch and clean verified merged local branch",
-    )
-    parser.add_argument("--remote", default="origin", help="Git remote name for --sync-local (default: origin)")
+    parser.add_argument("--require-check", action="append", default=[], help="Expected check name that must appear and pass (repeatable)")
+    parser.add_argument("--ignore-check", action="append", default=[], help="Non-required check name to ignore (repeatable; explicit authorization only)")
+    parser.add_argument("--dry-run", action="store_true", help="Strict read-only readiness check (executes zero write commands)")
     return parser
 
 
@@ -853,17 +923,18 @@ def main(argv: list[str] | None = None) -> int:
         return wait_and_merge(
             pr=args.pr,
             repo=args.repo,
+            expected_base=args.expected_base,
+            expected_head=args.expected_head,
             strategy=args.strategy,
             timeout=args.timeout,
             interval=args.interval,
             settle_grace=settle_grace,
             stale_grace=args.stale_grace,
             probe_vercel=args.probe_vercel,
-            expected_head=args.expected_head,
+            allow_vercel_bypass=args.allow_vercel_bypass,
+            require_checks=set(args.require_check),
             ignore_checks=set(args.ignore_check),
             dry_run=args.dry_run,
-            sync_local=args.sync_local,
-            remote=args.remote,
             run=runner,
         )
     except Exception as exc:  # noqa: BLE001

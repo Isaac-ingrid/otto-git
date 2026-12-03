@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Git preflight inspector for otto-git (Python 3.10+ stdlib only)."""
+"""Read-only, fail-closed Git preflight inspector for otto-git v1.1.0 (Python 3.10+ stdlib only)."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ if sys.version_info < (3, 10):
     sys.stderr.write("Error: Python 3.10 or higher is required.\n")
     raise SystemExit(2)
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 
-# Shared with otto-code-review so repos keep a single source of truth in AGENTS.md / CLAUDE.md
+# Shared schema with otto-code-review (AGENTS.md / CLAUDE.md)
 DEV_PROFILE_FILES = ("AGENTS.md", "CLAUDE.md")
 DEV_PROFILE_MARKERS = ("otto-dev", "oil-dev", "dev-profile")
 DEV_PROFILE_KEYS = {
@@ -65,11 +65,31 @@ BUILTIN_VERIFICATION_PATTERNS = (
     ".opencodereview/**",
 )
 
-DATA_OR_DOC_EXTS = {
-    ".md", ".mdx", ".json", ".lock", ".yaml", ".yml", ".toml",
-    ".svg", ".txt", ".csv", ".strings", ".stringsdict",
+POLICY_AND_CI_PATTERNS = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".gitattributes",
+    ".gitmodules",
+    ".github/workflows/**",
+    ".gitlab-ci.yml",
+    ".gitee/workflows/**",
+    ".circleci/config.yml",
+    "azure-pipelines.yml",
+)
+
+LOCKFILE_BASENAMES = {
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "uv.lock",
+    "cargo.lock",
+    "go.sum",
 }
 
+# Strictly lowercase for case-insensitive basename matching
 SENSITIVE_BASENAME_EXACT = {
     ".env",
     ".npmrc",
@@ -81,7 +101,7 @@ SENSITIVE_BASENAME_EXACT = {
     "id_ecdsa",
     "credentials.json",
     "service-account.json",
-    "serviceAccountKey.json",
+    "serviceaccountkey.json",
 }
 SENSITIVE_ENV_ALLOW_SUFFIXES = (".example", ".sample", ".template", ".dist", ".schema")
 SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"}
@@ -119,19 +139,18 @@ VALIDATION_MANIFESTS = (
     "Makefile",
     "Cargo.toml",
     "go.mod",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
 )
+
+URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+LEADING_DOTSLASH_RE = re.compile(r"^(?:\./)+")
 
 DEFAULT_MAX_FILE_MB = 5.0
 DEFAULT_MAX_SHIP_FILES = 12
 DEFAULT_MAX_SHIP_LINES = 400
 DEFAULT_FILE_LINE_LIMIT = 500
 DEFAULT_NEW_FILE_LINE_LIMIT = 400
-GROWTH_NET_LINES_THRESHOLD = 30
-LINE_ENDING_FLIP_MIN_LINES = 20
-MAX_SECRET_SCAN_BYTES = 262_144  # 256 KiB
+MAX_SCAN_OUTPUT_BYTES = 8 * 1024 * 1024  # 8 MiB hard cap for diff/log scans
+MAX_UNTRACKED_SCAN_BYTES = 262_144  # 256 KiB per untracked file
 
 
 def configure_stdio() -> None:
@@ -144,34 +163,47 @@ def configure_stdio() -> None:
                 pass
 
 
-def run_git(cwd: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def sanitize_text(text: str) -> str:
+    return URL_CREDS_RE.sub(r"\1***@", text or "")
+
+
+def run_git_bytes(cwd: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout,
     )
 
 
+def run_git(cwd: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    proc = run_git_bytes(cwd, *args, timeout=timeout)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        sanitize_text(proc.stderr.decode("utf-8", errors="replace")),
+    )
+
+
+def _norm_rel(path: str) -> str:
+    return LEADING_DOTSLASH_RE.sub("", path.replace("\\", "/"))
+
+
 def _match_glob(path: str, pattern: str) -> bool:
-    norm_path = path.replace("\\", "/").lstrip("./")
-    norm_pat = pattern.strip().replace("\\", "/").lstrip("./")
+    norm_path = _norm_rel(path)
+    norm_pat = _norm_rel(pattern.strip())
     if not norm_pat:
         return False
     if norm_pat.endswith("/"):
         norm_pat += "**"
-    if fnmatch.fnmatch(norm_path, norm_pat):
+    if fnmatch.fnmatchcase(norm_path, norm_pat):
         return True
-    if norm_pat.startswith("**/") and fnmatch.fnmatch(norm_path, norm_pat[3:]):
+    if norm_pat.startswith("**/") and fnmatch.fnmatchcase(norm_path, norm_pat[3:]):
         return True
-    if "/**/" in norm_pat:
-        collapsed = norm_pat.replace("/**/", "/")
-        if fnmatch.fnmatch(norm_path, collapsed):
-            return True
+    if "/**/" in norm_pat and fnmatch.fnmatchcase(norm_path, norm_pat.replace("/**/", "/")):
+        return True
     if norm_pat.endswith("/**"):
         prefix = norm_pat[:-3]
         if norm_path == prefix or norm_path.startswith(prefix + "/"):
@@ -183,64 +215,134 @@ def _match_any_glob(path: str, patterns: list[str] | tuple[str, ...]) -> list[st
     return [pat for pat in patterns if _match_glob(path, pat)]
 
 
-def load_dev_profile(root: Path) -> dict[str, Any] | None:
-    """Read otto-dev / oil-dev / dev-profile section from AGENTS.md or CLAUDE.md."""
-    for name in DEV_PROFILE_FILES:
-        path = root / name
-        if not path.is_file() or path.is_symlink():
+def _parse_dev_profile_text(text: str, source_name: str) -> dict[str, Any] | None:
+    lines = text.splitlines()
+    level = 0
+    start_line = 0
+    in_fence = False
+    values: dict[str, list[str]] = {}
+    for line_no, line in enumerate(lines, start=1):
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
             continue
-        lines = path.read_bytes()[:200_000].decode("utf-8", errors="ignore").splitlines()
-        level = 0
-        start_line = 0
-        in_fence = False
-        values: dict[str, list[str]] = {}
-        for line_no, line in enumerate(lines, start=1):
-            if line.lstrip().startswith(("```", "~~~")):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            heading = DEV_PROFILE_HEADING_RE.match(line)
-            if heading:
-                depth = len(heading.group(1))
-                if start_line and depth <= level:
-                    break
-                title_lower = heading.group(2).lower()
-                if not start_line and any(marker in title_lower for marker in DEV_PROFILE_MARKERS):
-                    level, start_line = depth, line_no
-                continue
-            item = DEV_PROFILE_ITEM_RE.match(line) if start_line else None
-            if not item:
-                continue
-            key = DEV_PROFILE_KEYS.get(re.sub(r"[*`_]", "", item.group(1)).strip().lower())
-            if not key:
-                continue
-            raw = item.group(2).strip()
-            found = DEV_PROFILE_CODE_RE.findall(raw)
-            if not found and raw:
-                found = re.split(r"[、,，]", raw) if key in DEV_PROFILE_GLOB_KEYS else [raw]
-            values.setdefault(key, []).extend(v.strip() for v in found if v.strip())
-        if start_line:
-            return {"source": f"{name}:{start_line}", **values}
+        if in_fence:
+            continue
+        heading = DEV_PROFILE_HEADING_RE.match(line)
+        if heading:
+            depth = len(heading.group(1))
+            if start_line and depth <= level:
+                break
+            title_lower = heading.group(2).lower()
+            if not start_line and any(marker in title_lower for marker in DEV_PROFILE_MARKERS):
+                level, start_line = depth, line_no
+            continue
+        item = DEV_PROFILE_ITEM_RE.match(line) if start_line else None
+        if not item:
+            continue
+        key = DEV_PROFILE_KEYS.get(re.sub(r"[*`_]", "", item.group(1)).strip().lower())
+        if not key:
+            continue
+        raw = item.group(2).strip()
+        found = DEV_PROFILE_CODE_RE.findall(raw)
+        if not found and raw:
+            found = re.split(r"[、,，]", raw) if key in DEV_PROFILE_GLOB_KEYS else [raw]
+        values.setdefault(key, []).extend(v.strip() for v in found if v.strip())
+    if start_line:
+        return {"source": f"{source_name}:{start_line}", **values}
     return None
+
+
+def _read_file_from_ref(root: Path, ref: str, rel_path: str) -> str | None:
+    proc = run_git_bytes(root, "show", f"{ref}:{rel_path}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout[:200_000].decode("utf-8", errors="replace")
+
+
+def load_dev_profile_trusted(
+    root: Path,
+    base_ref: str | None,
+    has_commits: bool,
+) -> tuple[dict[str, Any] | None, str, list[str]]:
+    """Load otto-dev profile from trusted base ref first; detect AGENTS.md vs CLAUDE.md conflicts."""
+    trust = "none"
+    found_profiles: list[tuple[str, dict[str, Any]]] = []
+
+    if has_commits and base_ref:
+        for name in DEV_PROFILE_FILES:
+            text = _read_file_from_ref(root, base_ref, name)
+            if text is not None:
+                parsed = _parse_dev_profile_text(text, f"{base_ref}:{name}")
+                if parsed:
+                    found_profiles.append((name, parsed))
+        if found_profiles:
+            trust = "trusted_base_ref"
+
+    if not found_profiles:
+        for name in DEV_PROFILE_FILES:
+            path = root / name
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                text = path.read_bytes()[:200_000].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            parsed = _parse_dev_profile_text(text, name)
+            if parsed:
+                found_profiles.append((name, parsed))
+        if found_profiles:
+            trust = "untrusted_working_tree"
+
+    if not found_profiles:
+        return None, trust, []
+
+    if len(found_profiles) == 1:
+        return found_profiles[0][1], trust, []
+
+    # Merge fail-closed when both AGENTS.md and CLAUDE.md define otto-dev sections
+    conflicts: list[str] = []
+    merged: dict[str, Any] = {"source": ", ".join(p["source"] for _, p in found_profiles)}
+    all_keys = set()
+    for _, prof in found_profiles:
+        all_keys.update(k for k in prof if k != "source")
+
+    for key in sorted(all_keys):
+        per_file = [(name, prof.get(key, [])) for name, prof in found_profiles if prof.get(key)]
+        if key in DEV_PROFILE_GLOB_KEYS:
+            combined: list[str] = []
+            for _, vals in per_file:
+                for v in vals:
+                    if v not in combined:
+                        combined.append(v)
+            merged[key] = combined
+        else:
+            # First file takes precedence for commands/limits, but record conflict if values differ
+            merged[key] = per_file[0][1]
+            if len(per_file) > 1 and per_file[0][1] != per_file[1][1]:
+                conflicts.append(f"profile_conflict:{key}({per_file[0][0]}!={per_file[1][0]})")
+
+    return merged, trust, conflicts
 
 
 def parse_remote_url(url: str) -> dict[str, Any]:
     raw = (url or "").strip()
     if not raw:
-        return {"platform": "none", "host": "", "repo_path": "", "web_base": ""}
+        return {"platform": "none", "host": "", "repo_path": "", "host_qualified_repo": "", "web_base": "", "sanitized_url": ""}
 
+    sanitized = sanitize_text(raw)
     host = ""
     repo_path = ""
     scheme = "https"
 
-    # SCP-like syntax: git@github.com:owner/repo.git
     scp_match = re.match(r"^(?:[^@]+@)?([^:/]+):(.+)$", raw)
     if "://" not in raw and scp_match:
         host = scp_match.group(1).strip()
         repo_path = scp_match.group(2).strip()
     else:
-        parsed = urllib.parse.urlsplit(raw)
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return {"platform": "invalid", "host": "", "repo_path": "", "host_qualified_repo": "", "web_base": "", "sanitized_url": sanitized}
         if parsed.hostname:
             host = parsed.hostname
             repo_path = parsed.path.lstrip("/")
@@ -249,8 +351,7 @@ def parse_remote_url(url: str) -> dict[str, Any]:
             if parsed.port and parsed.scheme in {"http", "https"}:
                 host = f"{host}:{parsed.port}"
         else:
-            # Local filesystem path remote
-            return {"platform": "local", "host": "", "repo_path": raw, "web_base": ""}
+            return {"platform": "local", "host": "", "repo_path": sanitized, "host_qualified_repo": "", "web_base": "", "sanitized_url": sanitized}
 
     if repo_path.endswith(".git"):
         repo_path = repo_path[:-4]
@@ -265,17 +366,18 @@ def parse_remote_url(url: str) -> dict[str, Any]:
         platform = "gitee"
     elif host_only == "bitbucket.org" or "bitbucket" in host_only:
         platform = "bitbucket"
-    elif "codeup.aliyun.com" in host_only:
-        platform = "codeup"
     else:
         platform = "generic"
 
     web_base = f"{scheme}://{host}/{repo_path}" if host and repo_path else ""
+    host_qualified = f"{host_only}/{repo_path}" if host_only and repo_path else ""
     return {
         "platform": platform,
         "host": host,
         "repo_path": repo_path,
+        "host_qualified_repo": host_qualified,
         "web_base": web_base,
+        "sanitized_url": sanitized,
     }
 
 
@@ -297,7 +399,8 @@ def build_pr_create_url(remote_info: dict[str, Any], base_branch: str, head_bran
         return f"{web_base}/pull/new/{q_head}...{q_base}"
     if platform == "bitbucket":
         return f"{web_base}/pull-requests/new?source={q_head}&dest={q_base}"
-    return web_base
+    # Do not fabricate a PR creation URL for unknown generic hosts
+    return ""
 
 
 def detect_in_progress_ops(git_dir: Path) -> list[str]:
@@ -316,56 +419,59 @@ def detect_in_progress_ops(git_dir: Path) -> list[str]:
 
 
 def list_worktrees(root: Path) -> list[dict[str, Any]]:
-    proc = run_git(root, "worktree", "list", "--porcelain")
+    proc = run_git_bytes(root, "worktree", "list", "--porcelain", "-z")
     if proc.returncode != 0:
         return []
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
-    for line in proc.stdout.splitlines():
-        if not line.strip():
+    for token_b in proc.stdout.split(b"\0"):
+        token = token_b.decode("utf-8", errors="replace")
+        if not token:
             if current:
                 entries.append(current)
                 current = {}
             continue
-        if line.startswith("worktree "):
-            current["path"] = line[len("worktree "):].strip()
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD "):].strip()
-        elif line.startswith("branch "):
-            ref = line[len("branch "):].strip()
+        if token.startswith("worktree "):
+            current["path"] = token[len("worktree "):]
+        elif token.startswith("HEAD "):
+            current["head"] = token[len("HEAD "):]
+        elif token.startswith("branch "):
+            ref = token[len("branch "):]
             current["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-        elif line == "detached":
+        elif token == "detached":
             current["detached"] = True
-        elif line == "bare":
+        elif token == "bare":
             current["bare"] = True
     if current:
         entries.append(current)
     return entries
 
 
-def parse_porcelain_z(raw_stdout: str) -> dict[str, list[str]]:
+def parse_porcelain_z_bytes(raw: bytes) -> dict[str, list[str]]:
     staged: list[str] = []
     unstaged: list[str] = []
     untracked: list[str] = []
     unmerged: list[str] = []
+    rename_pairs: list[tuple[str, str]] = []
 
-    tokens = raw_stdout.split("\0")
+    tokens = raw.split(b"\0")
     i = 0
     while i < len(tokens):
-        entry = tokens[i]
+        entry_b = tokens[i]
         i += 1
-        if not entry:
+        if len(entry_b) < 4:
             continue
-        if len(entry) < 3:
-            continue
-        xy = entry[:2]
-        path = entry[3:].replace("\\", "/")
+        xy = entry_b[:2].decode("ascii", errors="replace")
+        path = entry_b[3:].decode("utf-8", errors="replace")
         x, y = xy[0], xy[1]
 
-        # Rename / copy entries have a second NUL-terminated source path
+        old_path: str | None = None
         if x in {"R", "C"} or y in {"R", "C"}:
             if i < len(tokens):
+                old_path = tokens[i].decode("utf-8", errors="replace")
                 i += 1
+                if old_path:
+                    rename_pairs.append((old_path, path))
 
         if xy == "??":
             untracked.append(path)
@@ -377,6 +483,8 @@ def parse_porcelain_z(raw_stdout: str) -> dict[str, list[str]]:
             continue
         if x != " ":
             staged.append(path)
+            if old_path:
+                staged.append(old_path)
         if y != " ":
             unstaged.append(path)
 
@@ -388,30 +496,33 @@ def parse_porcelain_z(raw_stdout: str) -> dict[str, list[str]]:
     }
 
 
-def resolve_default_branch(root: Path, remote: str, explicit_base: str | None) -> tuple[str, str]:
-    """Return (base_branch_short_name, base_ref_for_comparison)."""
+def resolve_base_ref(root: Path, remote: str, explicit_base: str | None) -> tuple[str, str, bool]:
+    """Return (short_base_name, resolved_ref, base_resolved). Never silently guesses current branch."""
     if explicit_base:
-        remote_candidate = f"refs/remotes/{remote}/{explicit_base}"
-        if run_git(root, "show-ref", "--verify", "--quiet", remote_candidate).returncode == 0:
-            return explicit_base, f"{remote}/{explicit_base}"
-        return explicit_base, explicit_base
+        for ref_check, ref_name in (
+            (f"refs/remotes/{remote}/{explicit_base}", f"{remote}/{explicit_base}"),
+            (f"refs/heads/{explicit_base}", explicit_base),
+            (explicit_base, explicit_base),
+        ):
+            if run_git(root, "rev-parse", "--verify", "--quiet", ref_check).returncode == 0:
+                return explicit_base, ref_name, True
+        return explicit_base, "", False
 
     sym = run_git(root, "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD")
     if sym.returncode == 0 and sym.stdout.strip():
         ref = sym.stdout.strip()
         short = ref[len(remote) + 1:] if ref.startswith(f"{remote}/") else ref
-        return short, ref
+        return short, ref, True
 
-    for candidate in ("main", "master", "develop"):
+    for candidate in ("main", "master"):
         if run_git(root, "show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{candidate}").returncode == 0:
-            return candidate, f"{remote}/{candidate}"
+            return candidate, f"{remote}/{candidate}", True
 
-    for candidate in ("main", "master", "develop"):
+    for candidate in ("main", "master"):
         if run_git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}").returncode == 0:
-            return candidate, candidate
+            return candidate, candidate, True
 
-    cur = run_git(root, "branch", "--show-current").stdout.strip() or "HEAD"
-    return cur, cur
+    return "", "", False
 
 
 def count_ahead_behind(root: Path, left_ref: str, right_ref: str = "HEAD") -> tuple[int, int] | None:
@@ -422,33 +533,45 @@ def count_ahead_behind(root: Path, left_ref: str, right_ref: str = "HEAD") -> tu
     if len(parts) != 2:
         return None
     try:
-        behind = int(parts[0])
-        ahead = int(parts[1])
-        return ahead, behind
+        return int(parts[1]), int(parts[0])  # (ahead, behind)
     except ValueError:
         return None
 
 
-def parse_numstat(output: str) -> dict[str, tuple[int, int, bool]]:
+def parse_numstat_z(raw: bytes) -> dict[str, tuple[int, int, bool]]:
+    """Parse `git diff --numstat -z` accurately, preserving renames and special characters."""
     result: dict[str, tuple[int, int, bool]] = {}
-    for line in output.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) != 3:
+    tokens = raw.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if not tok:
             continue
-        add_s, del_s, path = parts
-        norm = path.replace("\\", "/")
-        if add_s == "-" or del_s == "-":
-            result[norm] = (0, 0, True)
+        parts = tok.split(b"\t", 2)
+        if len(parts) < 3:
+            continue
+        add_b, del_b, path_b = parts
+        is_bin = add_b == b"-" or del_b == b"-"
+        adds = 0 if is_bin else int(add_b.decode("ascii", errors="replace") or "0")
+        dels = 0 if is_bin else int(del_b.decode("ascii", errors="replace") or "0")
+        if path_b == b"":
+            # Rename in -z format: next two NUL-separated tokens are old_path, new_path
+            if i + 1 < len(tokens):
+                old_p = tokens[i].decode("utf-8", errors="replace")
+                new_p = tokens[i + 1].decode("utf-8", errors="replace")
+                i += 2
+                result[new_p] = (adds, dels, is_bin)
+                if old_p and old_p not in result:
+                    result[old_p] = (0, 0, is_bin)
         else:
-            try:
-                result[norm] = (int(add_s), int(del_s), False)
-            except ValueError:
-                continue
+            path = path_b.decode("utf-8", errors="replace")
+            result[path] = (adds, dels, is_bin)
     return result
 
 
 def is_sensitive_filename(path: str) -> str | None:
-    norm = path.replace("\\", "/")
+    norm = _norm_rel(path)
     base = Path(norm).name
     lower = base.lower()
     if lower in SENSITIVE_BASENAME_EXACT:
@@ -461,7 +584,7 @@ def is_sensitive_filename(path: str) -> str | None:
     return None
 
 
-def scan_added_lines_for_secrets(diff_text: str) -> list[dict[str, Any]]:
+def scan_patch_added_lines(diff_text: str, scope: str) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     current_file = ""
     line_no = 0
@@ -480,7 +603,7 @@ def scan_added_lines_for_secrets(diff_text: str) -> list[dict[str, Any]]:
             content = line[1:]
             for rule_name, pattern in SECRET_CONTENT_PATTERNS:
                 if pattern.search(content):
-                    hits.append({"file": current_file, "line": line_no, "rule": rule_name})
+                    hits.append({"scope": scope, "file": current_file, "line": line_no, "rule": rule_name})
                     break
             line_no += 1
         elif not line.startswith("-"):
@@ -488,27 +611,200 @@ def scan_added_lines_for_secrets(diff_text: str) -> list[dict[str, Any]]:
     return hits
 
 
-def scan_untracked_file_for_secrets(root: Path, rel_path: str) -> list[dict[str, Any]]:
+def scan_untracked_file(root: Path, rel_path: str) -> tuple[list[dict[str, Any]], str | None]:
     full = root / rel_path
     if not full.is_file() or full.is_symlink():
-        return []
+        return [], None
     try:
         size = full.stat().st_size
-        if size > MAX_SECRET_SCAN_BYTES:
-            return []
+        if size > MAX_UNTRACKED_SCAN_BYTES:
+            return [], f"untracked_exceeds_scan_cap:{rel_path}"
         raw = full.read_bytes()
     except OSError:
-        return []
+        return [], f"untracked_read_error:{rel_path}"
     if b"\x00" in raw:
-        return []
-    text = raw.decode("utf-8", errors="ignore")
+        return [], None
+    text = raw.decode("utf-8", errors="replace")
     hits: list[dict[str, Any]] = []
     for idx, line in enumerate(text.splitlines(), start=1):
         for rule_name, pattern in SECRET_CONTENT_PATTERNS:
             if pattern.search(line):
-                hits.append({"file": rel_path, "line": idx, "rule": rule_name})
+                hits.append({"scope": "untracked", "file": rel_path, "line": idx, "rule": rule_name})
                 break
-    return hits
+    return hits, None
+
+
+def inspect_staged_blobs(
+    root: Path,
+    staged_paths: list[str],
+    max_file_bytes: int,
+) -> tuple[list[dict[str, Any]], list[str], str | None]:
+    """Inspect actual index blob sizes and gitlink (160000) submodules."""
+    if not staged_paths:
+        return [], [], None
+    ls_proc = run_git_bytes(root, "ls-files", "-s", "-z", "--", *staged_paths)
+    if ls_proc.returncode != 0:
+        return [], [], "staged_ls_files_failed"
+
+    blobs_to_check: list[tuple[str, str]] = []
+    submodules: list[str] = []
+    for entry_b in ls_proc.stdout.split(b"\0"):
+        if not entry_b or b"\t" not in entry_b:
+            continue
+        meta_b, path_b = entry_b.split(b"\t", 1)
+        parts = meta_b.decode("ascii", errors="replace").split()
+        if len(parts) < 2:
+            continue
+        mode, oid = parts[0], parts[1]
+        path = path_b.decode("utf-8", errors="replace")
+        if mode == "160000":
+            submodules.append(path)
+        else:
+            blobs_to_check.append((oid, path))
+
+    if not blobs_to_check:
+        return [], sorted(set(submodules)), None
+
+    stdin_data = "".join(f"{oid}\n" for oid, _ in blobs_to_check).encode("ascii")
+    cat_proc = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectsize)"],
+        cwd=str(root),
+        input=stdin_data,
+        capture_output=True,
+        timeout=30,
+    )
+    if cat_proc.returncode != 0:
+        return [], sorted(set(submodules)), "staged_blob_size_check_failed"
+
+    large: list[dict[str, Any]] = []
+    size_lines = cat_proc.stdout.decode("ascii", errors="replace").splitlines()
+    for (_, path), sz_line in zip(blobs_to_check, size_lines):
+        try:
+            sz = int(sz_line.strip())
+        except ValueError:
+            continue
+        if sz > max_file_bytes:
+            large.append({"scope": "staged", "file": path, "size_mb": round(sz / (1024 * 1024), 2)})
+    return large, sorted(set(submodules)), None
+
+
+def inspect_push_history_objects(
+    root: Path,
+    base_ref: str,
+    max_file_bytes: int,
+) -> tuple[list[dict[str, Any]], list[str], list[str], str | None]:
+    """Scan all commits in base_ref..HEAD for secrets, large blobs, touched filenames, and submodules."""
+    # 1. All touched filenames across every commit in base_ref..HEAD
+    names_proc = run_git_bytes(root, "log", "--name-only", "-z", "--format=", f"{base_ref}..HEAD")
+    if names_proc.returncode != 0:
+        return [], [], [], "push_history_names_failed"
+    touched_files = sorted({
+        tok.decode("utf-8", errors="replace").strip("\n")
+        for tok in names_proc.stdout.split(b"\0")
+        if tok.strip(b"\n")
+    })
+
+    # 2. Every commit patch for secrets (catches add-then-delete inside unpushed history)
+    patch_proc = run_git_bytes(
+        root, "log", "-p", "--no-color", "--no-ext-diff", "--unified=0", f"{base_ref}..HEAD"
+    )
+    if patch_proc.returncode != 0:
+        return [], touched_files, [], "push_history_patch_failed"
+    incomplete_reason: str | None = None
+    raw_patch = patch_proc.stdout
+    if len(raw_patch) > MAX_SCAN_OUTPUT_BYTES:
+        raw_patch = raw_patch[:MAX_SCAN_OUTPUT_BYTES]
+        incomplete_reason = "push_history_patch_exceeds_scan_cap"
+    secret_hits = scan_patch_added_lines(raw_patch.decode("utf-8", errors="replace"), "push_history")
+
+    # 3. All blob object sizes & gitlinks introduced in base_ref..HEAD
+    rev_proc = run_git_bytes(root, "rev-list", "--objects", f"{base_ref}..HEAD")
+    if rev_proc.returncode != 0:
+        return secret_hits, touched_files, [], "push_history_revlist_failed"
+
+    cat_proc = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)"],
+        cwd=str(root),
+        input=rev_proc.stdout,
+        capture_output=True,
+        timeout=30,
+    )
+    if cat_proc.returncode != 0:
+        return secret_hits, touched_files, [], "push_history_blob_check_failed"
+
+    large_blobs: list[dict[str, Any]] = []
+    for line in cat_proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) < 3 or parts[0] != "blob":
+            continue
+        try:
+            sz = int(parts[1])
+        except ValueError:
+            continue
+        if sz > max_file_bytes:
+            large_blobs.append({"scope": "push_history", "file": parts[2], "size_mb": round(sz / (1024 * 1024), 2)})
+
+    # 4. Check submodule gitlinks in diff base_ref..HEAD
+    raw_diff = run_git_bytes(root, "diff", "--raw", "-z", f"{base_ref}..HEAD")
+    submodules: list[str] = []
+    if raw_diff.returncode == 0:
+        tokens = raw_diff.stdout.split(b"\0")
+        i = 0
+        while i + 1 < len(tokens):
+            meta = tokens[i].decode("ascii", errors="replace")
+            path = tokens[i + 1].decode("utf-8", errors="replace")
+            i += 2
+            if "160000" in meta:
+                submodules.append(path)
+
+    return secret_hits, touched_files, large_blobs + [{"submodule": s} for s in sorted(set(submodules))], incomplete_reason
+
+
+def detect_eol_and_whitespace_diffs(
+    root: Path,
+    staged: list[str],
+    unstaged: list[str],
+    has_commits: bool,
+) -> tuple[list[str], list[str]]:
+    """Distinguish verified EOL mismatches (via git ls-files --eol) from generic whitespace-only diffs."""
+    eol_mismatch: list[str] = []
+    whitespace_only: list[str] = []
+    candidates = sorted(set(staged + unstaged))
+    if not has_commits or not candidates:
+        return eol_mismatch, whitespace_only
+
+    ns_raw_p = run_git_bytes(root, "diff", "--numstat", "-z", "HEAD")
+    ns_w_p = run_git_bytes(root, "diff", "-w", "--numstat", "-z", "HEAD")
+    if ns_raw_p.returncode != 0 or ns_w_p.returncode != 0:
+        return eol_mismatch, whitespace_only
+
+    ns_raw = parse_numstat_z(ns_raw_p.stdout)
+    ns_w = parse_numstat_z(ns_w_p.stdout)
+
+    eol_map: dict[str, tuple[str, str]] = {}
+    eol_p = run_git_bytes(root, "ls-files", "--eol", "-z", "--", *candidates)
+    if eol_p.returncode == 0:
+        for entry_b in eol_p.stdout.split(b"\0"):
+            if not entry_b or b"\t" not in entry_b:
+                continue
+            meta_b, path_b = entry_b.split(b"\t", 1)
+            meta = meta_b.decode("ascii", errors="replace").split()
+            i_eol = next((m[2:] for m in meta if m.startswith("i/")), "")
+            w_eol = next((m[2:] for m in meta if m.startswith("w/")), "")
+            eol_map[path_b.decode("utf-8", errors="replace")] = (i_eol, w_eol)
+
+    for path, (adds, dels, is_bin) in ns_raw.items():
+        if is_bin or (adds + dels) < 10:
+            continue
+        w_adds, w_dels, _ = ns_w.get(path, (0, 0, False))
+        if w_adds == 0 and w_dels == 0:
+            i_eol, w_eol = eol_map.get(path, ("", ""))
+            if i_eol and w_eol and i_eol != w_eol and "crlf" in (i_eol, w_eol):
+                eol_mismatch.append(path)
+            else:
+                whitespace_only.append(path)
+
+    return sorted(set(eol_mismatch)), sorted(set(whitespace_only))
 
 
 def discover_ci_workflows(root: Path) -> list[str]:
@@ -536,18 +832,25 @@ def list_merged_local_branches(
     current_branch: str,
     worktrees: list[dict[str, Any]],
 ) -> list[str]:
-    proc = run_git(root, "branch", "--merged", base_ref, "--format=%(refname:short)")
-    if proc.returncode != 0:
+    """List local branches verified as strict ancestors of explicit base_ref (never relies on upstream guess)."""
+    if not base_ref:
+        return []
+    refs_proc = run_git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+    if refs_proc.returncode != 0:
         return []
     protected = {default_branch, current_branch}
     for wt in worktrees:
         if wt.get("branch"):
             protected.add(wt["branch"])
-    return sorted(
-        b.strip()
-        for b in proc.stdout.splitlines()
-        if b.strip() and b.strip() not in protected
-    )
+
+    merged: list[str] = []
+    for branch in (ln.strip() for ln in refs_proc.stdout.splitlines() if ln.strip()):
+        if branch in protected:
+            continue
+        anc = run_git(root, "merge-base", "--is-ancestor", f"refs/heads/{branch}", base_ref)
+        if anc.returncode == 0:
+            merged.append(branch)
+    return sorted(merged)
 
 
 def collect_preflight(
@@ -561,6 +864,14 @@ def collect_preflight(
     list_merged: bool = False,
 ) -> dict[str, Any]:
     target = workspace.resolve()
+    if not target.exists():
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "status": "ERROR",
+            "workspace": str(target),
+            "detail": "workspace path does not exist",
+        }
+
     top = run_git(target, "rev-parse", "--show-toplevel")
     if top.returncode != 0 or not top.stdout.strip():
         return {
@@ -583,56 +894,63 @@ def collect_preflight(
 
     in_progress_ops = detect_in_progress_ops(git_dir)
     current_branch = run_git(root, "branch", "--show-current").stdout.strip()
-    head_proc = run_git(root, "rev-parse", "--short=12", "HEAD")
+    head_proc = run_git(root, "rev-parse", "HEAD")
     has_commits = head_proc.returncode == 0 and bool(head_proc.stdout.strip())
-    head_oid = head_proc.stdout.strip() if has_commits else ""
+    head_oid_full = head_proc.stdout.strip() if has_commits else ""
     detached_head = has_commits and not current_branch
 
     worktrees = list_worktrees(root)
-    default_branch, base_ref = resolve_default_branch(root, remote, base)
-    base_checked_out_elsewhere = any(
-        wt.get("branch") == default_branch and Path(wt.get("path", "")).resolve() != root
-        for wt in worktrees
-        if wt.get("path")
+    default_branch, base_ref, base_resolved = resolve_base_ref(root, remote, base)
+    base_checked_out_elsewhere = bool(
+        default_branch
+        and any(
+            wt.get("branch") == default_branch and Path(wt.get("path", "")).resolve() != root
+            for wt in worktrees
+            if wt.get("path")
+        )
     )
 
-    # Remote & hosting platform
-    remote_url_proc = run_git(root, "remote", "get-url", remote)
-    remote_url = remote_url_proc.stdout.strip() if remote_url_proc.returncode == 0 else ""
-    remote_info = parse_remote_url(remote_url)
+    # Remote fetch & push URLs (sanitized)
+    fetch_url_proc = run_git(root, "remote", "get-url", remote)
+    push_url_proc = run_git(root, "remote", "get-url", "--push", remote)
+    raw_fetch_url = fetch_url_proc.stdout.strip() if fetch_url_proc.returncode == 0 else ""
+    raw_push_url = push_url_proc.stdout.strip() if push_url_proc.returncode == 0 else raw_fetch_url
+    remote_info = parse_remote_url(raw_fetch_url)
+    push_remote_info = parse_remote_url(raw_push_url)
     available_clis = {
         "gh": bool(shutil.which("gh")),
         "glab": bool(shutil.which("glab")),
         "tea": bool(shutil.which("tea")),
         "vercel": bool(shutil.which("vercel")),
     }
-    pr_create_url = build_pr_create_url(remote_info, default_branch, current_branch)
+    pr_create_url = build_pr_create_url(remote_info, default_branch, current_branch) if base_resolved else ""
 
-    # Status & working tree files
-    status_proc = run_git(root, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall")
-    tree = parse_porcelain_z(status_proc.stdout) if status_proc.returncode == 0 else {
-        "staged": [], "unstaged": [], "untracked": [], "unmerged": []
-    }
+    # Fail-closed status probe
+    status_proc = run_git_bytes(root, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall")
+    if status_proc.returncode != 0:
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "status": "ERROR",
+            "workspace": str(root),
+            "detail": f"git status failed: {sanitize_text(status_proc.stderr.decode('utf-8', errors='replace')).strip()}",
+        }
+    tree = parse_porcelain_z_bytes(status_proc.stdout)
     dirty_files = sorted(set(tree["staged"] + tree["unstaged"] + tree["untracked"] + tree["unmerged"]))
 
     # Ahead / behind base
     ahead_base = 0
     behind_base = 0
     unmerged_commits: list[str] = []
-    branch_changed_files: list[str] = []
-    if has_commits and run_git(root, "rev-parse", "--verify", "--quiet", base_ref).returncode == 0:
+    if has_commits and base_resolved:
         ab = count_ahead_behind(root, base_ref, "HEAD")
-        if ab:
+        if ab is not None:
             ahead_base, behind_base = ab
         if ahead_base > 0:
             log_p = run_git(root, "log", "--oneline", f"{base_ref}..HEAD", "-n", "30")
             if log_p.returncode == 0:
                 unmerged_commits = [ln.strip() for ln in log_p.stdout.splitlines() if ln.strip()]
-            bdiff_p = run_git(root, "-c", "core.quotePath=false", "diff", "--name-only", f"{base_ref}...HEAD")
-            if bdiff_p.returncode == 0:
-                branch_changed_files = [ln.strip().replace("\\", "/") for ln in bdiff_p.stdout.splitlines() if ln.strip()]
 
-    # Upstream tracking status
+    # Upstream tracking
     ahead_upstream = 0
     behind_upstream = 0
     upstream_ref = ""
@@ -640,160 +958,162 @@ def collect_preflight(
     if up_proc.returncode == 0 and up_proc.stdout.strip():
         upstream_ref = up_proc.stdout.strip()
         uab = count_ahead_behind(root, upstream_ref, "HEAD")
-        if uab:
+        if uab is not None:
             ahead_upstream, behind_upstream = uab
 
     stash_proc = run_git(root, "stash", "list")
     stash_count = len([ln for ln in stash_proc.stdout.splitlines() if ln.strip()]) if stash_proc.returncode == 0 else 0
 
-    all_changed_files = sorted(set(dirty_files + branch_changed_files))
-
-    # Load otto-dev profile & manifests
-    dev_profile = load_dev_profile(root)
+    # Trusted otto-dev profile (from base_ref first)
+    dev_profile, profile_trust, profile_conflicts = load_dev_profile_trusted(
+        root, base_ref if base_resolved else None, has_commits
+    )
     ci_workflows = discover_ci_workflows(root)
     validation_manifests = [name for name in VALIDATION_MANIFESTS if (root / name).is_file()]
 
-    # Diff stats (working tree + branch commits if any)
-    numstat_combined: dict[str, tuple[int, int, bool]] = {}
-    if has_commits and dirty_files:
-        ns_p = run_git(root, "-c", "core.quotePath=false", "diff", "--numstat", "HEAD")
-        if ns_p.returncode == 0:
-            numstat_combined.update(parse_numstat(ns_p.stdout))
-    if has_commits and ahead_base > 0 and run_git(root, "rev-parse", "--verify", "--quiet", base_ref).returncode == 0:
-        ns_b = run_git(root, "-c", "core.quotePath=false", "diff", "--numstat", f"{base_ref}...HEAD")
-        if ns_b.returncode == 0:
-            for k, v in parse_numstat(ns_b.stdout).items():
-                if k not in numstat_combined:
-                    numstat_combined[k] = v
-
-    # CRLF whole-file flip detection (for working tree changes)
-    crlf_flip_files: list[str] = []
-    if has_commits and (tree["staged"] or tree["unstaged"]):
-        ns_raw = parse_numstat(run_git(root, "-c", "core.quotePath=false", "diff", "--numstat", "HEAD").stdout)
-        ns_nowhite = parse_numstat(run_git(root, "-c", "core.quotePath=false", "diff", "-w", "--numstat", "HEAD").stdout)
-        for path, (adds, dels, is_bin) in ns_raw.items():
-            if is_bin:
-                continue
-            if adds + dels >= LINE_ENDING_FLIP_MIN_LINES:
-                w_adds, w_dels, _ = ns_nowhite.get(path, (0, 0, False))
-                if w_adds == 0 and w_dels == 0:
-                    crlf_flip_files.append(path)
-    crlf_flip_files.sort()
-
-    # Security & hygiene checks
-    sensitive_files: list[dict[str, str]] = []
-    junk_files: list[str] = []
-    large_files: list[dict[str, Any]] = []
-    secret_pattern_hits: list[dict[str, Any]] = []
+    scan_incomplete: list[str] = []
     max_file_bytes = int(max_file_mb * 1024 * 1024)
 
+    # --- OBJECT 1: Commit scope (actual staged index) ---
+    staged_secret_hits: list[dict[str, Any]] = []
+    if tree["staged"]:
+        staged_diff_p = run_git_bytes(root, "diff", "--cached", "--no-color", "--no-ext-diff", "--unified=0")
+        if staged_diff_p.returncode != 0:
+            scan_incomplete.append("staged_diff_failed")
+        else:
+            raw_s = staged_diff_p.stdout
+            if len(raw_s) > MAX_SCAN_OUTPUT_BYTES:
+                raw_s = raw_s[:MAX_SCAN_OUTPUT_BYTES]
+                scan_incomplete.append("staged_diff_exceeds_scan_cap")
+            staged_secret_hits = scan_patch_added_lines(raw_s.decode("utf-8", errors="replace"), "staged")
+
+    staged_large_blobs, staged_submodules, staged_blob_err = inspect_staged_blobs(root, tree["staged"], max_file_bytes)
+    if staged_blob_err:
+        scan_incomplete.append(staged_blob_err)
+
+    # --- OBJECT 2: Push history scope (base_ref..HEAD every commit & blob) ---
+    push_secret_hits: list[dict[str, Any]] = []
+    push_touched_files: list[str] = []
+    push_large_blobs: list[dict[str, Any]] = []
+    push_submodules: list[str] = []
+    if has_commits and base_resolved and ahead_base > 0:
+        p_sec, p_files, p_objs, p_err = inspect_push_history_objects(root, base_ref, max_file_bytes)
+        push_secret_hits = p_sec
+        push_touched_files = p_files
+        for item in p_objs:
+            if "submodule" in item:
+                push_submodules.append(item["submodule"])
+            else:
+                push_large_blobs.append(item)
+        if p_err:
+            scan_incomplete.append(p_err)
+
+    # --- OBJECT 3: Working tree advisories (unstaged & untracked) ---
+    wt_secret_hits: list[dict[str, Any]] = []
+    if has_commits and tree["unstaged"]:
+        u_diff_p = run_git_bytes(root, "diff", "--no-color", "--no-ext-diff", "--unified=0")
+        if u_diff_p.returncode != 0:
+            scan_incomplete.append("unstaged_diff_failed")
+        else:
+            raw_u = u_diff_p.stdout
+            if len(raw_u) > MAX_SCAN_OUTPUT_BYTES:
+                raw_u = raw_u[:MAX_SCAN_OUTPUT_BYTES]
+                scan_incomplete.append("unstaged_diff_exceeds_scan_cap")
+            wt_secret_hits.extend(scan_patch_added_lines(raw_u.decode("utf-8", errors="replace"), "unstaged"))
+
+    wt_large_files: list[dict[str, Any]] = []
+    for rel in tree["untracked"]:
+        hits, cap_err = scan_untracked_file(root, rel)
+        wt_secret_hits.extend(hits)
+        if cap_err:
+            scan_incomplete.append(cap_err)
+        full = root / rel
+        if full.is_file() and not full.is_symlink():
+            try:
+                sz = full.stat().st_size
+                if sz > max_file_bytes:
+                    wt_large_files.append({"scope": "untracked", "file": rel, "size_mb": round(sz / (1024 * 1024), 2)})
+            except OSError:
+                pass
+
+    # Combine unique secret hits and large objects
+    all_secret_hits: list[dict[str, Any]] = []
+    seen_sec: set[tuple[str, str, int, str]] = set()
+    for hit in staged_secret_hits + push_secret_hits + wt_secret_hits:
+        key = (hit["scope"], hit["file"], int(hit["line"]), hit["rule"])
+        if key not in seen_sec:
+            seen_sec.add(key)
+            all_secret_hits.append(hit)
+
+    all_large_files = staged_large_blobs + push_large_blobs + wt_large_files
+    submodule_hits = sorted(set(staged_submodules + push_submodules))
+
+    # Candidate changed files for risk & hygiene assessment
+    all_changed_files = sorted(set(dirty_files + push_touched_files))
+    sensitive_files: list[dict[str, str]] = []
+    junk_files: list[str] = []
     for rel in all_changed_files:
         sens = is_sensitive_filename(rel)
         if sens:
             sensitive_files.append({"file": rel, "reason": sens})
         if _match_any_glob(rel, JUNK_PATH_PATTERNS):
             junk_files.append(rel)
+
+    eol_mismatch_files, whitespace_only_files = detect_eol_and_whitespace_diffs(
+        root, tree["staged"], tree["unstaged"], has_commits
+    )
+
+    # Accurate churn count (added + deleted across candidate diff vs base_ref, or staged/untracked if no base)
+    total_churn_lines = 0
+    diff_numstat: dict[str, tuple[int, int, bool]] = {}
+    if has_commits and base_resolved:
+        ns_p = run_git_bytes(root, "diff", "--numstat", "-z", base_ref)
+        if ns_p.returncode == 0:
+            diff_numstat = parse_numstat_z(ns_p.stdout)
+        else:
+            scan_incomplete.append("base_diff_numstat_failed")
+    elif has_commits:
+        ns_p = run_git_bytes(root, "diff", "--numstat", "-z", "HEAD")
+        if ns_p.returncode == 0:
+            diff_numstat = parse_numstat_z(ns_p.stdout)
+    elif tree["staged"]:
+        ns_p = run_git_bytes(root, "diff", "--cached", "--numstat", "-z")
+        if ns_p.returncode == 0:
+            diff_numstat = parse_numstat_z(ns_p.stdout)
+
+    for path, (adds, dels, is_bin) in diff_numstat.items():
+        if is_bin or Path(path).name.lower() in LOCKFILE_BASENAMES:
+            continue
+        total_churn_lines += adds + dels
+
+    for rel in tree["untracked"]:
+        if Path(rel).name.lower() in LOCKFILE_BASENAMES:
+            continue
         full = root / rel
         if full.is_file() and not full.is_symlink():
             try:
-                sz = full.stat().st_size
-                if sz > max_file_bytes:
-                    large_files.append({"file": rel, "size_mb": round(sz / (1024 * 1024), 2)})
+                raw = full.read_bytes()
+                if b"\x00" not in raw:
+                    total_churn_lines += len(raw.splitlines())
             except OSError:
                 pass
 
-    # Scan diff added lines + untracked files for high-confidence secrets
-    if has_commits and (tree["staged"] or tree["unstaged"]):
-        diff_p = run_git(
-            root, "-c", "core.quotePath=false",
-            "diff", "--no-color", "--no-ext-diff", "--unified=0", "HEAD",
-        )
-        if diff_p.returncode == 0:
-            secret_pattern_hits.extend(scan_added_lines_for_secrets(diff_p.stdout))
-    elif tree["staged"]:
-        diff_p = run_git(
-            root, "-c", "core.quotePath=false",
-            "diff", "--cached", "--no-color", "--no-ext-diff", "--unified=0",
-        )
-        if diff_p.returncode == 0:
-            secret_pattern_hits.extend(scan_added_lines_for_secrets(diff_p.stdout))
-
-    for rel in tree["untracked"]:
-        secret_pattern_hits.extend(scan_untracked_file_for_secrets(root, rel))
-
-    # Also scan already-committed changes on feature branch ahead of base
-    if has_commits and ahead_base > 0 and run_git(root, "rev-parse", "--verify", "--quiet", base_ref).returncode == 0:
-        b_secret_p = run_git(
-            root, "-c", "core.quotePath=false",
-            "diff", "--no-color", "--no-ext-diff", "--unified=0", f"{base_ref}...HEAD",
-        )
-        if b_secret_p.returncode == 0:
-            secret_pattern_hits.extend(scan_added_lines_for_secrets(b_secret_p.stdout))
-
-    # Deduplicate secret hits while preserving order
-    seen_secrets: set[tuple[str, int, str]] = set()
-    dedup_secrets: list[dict[str, Any]] = []
-    for hit in secret_pattern_hits:
-        key = (str(hit["file"]), int(hit["line"]), str(hit["rule"]))
-        if key not in seen_secrets:
-            seen_secrets.add(key)
-            dedup_secrets.append(hit)
-    secret_pattern_hits = dedup_secrets
-
-    # Risk & otto-dev profile hits
+    # Risk evaluation from trusted policy
     do_not_edit_patterns = (dev_profile or {}).get("do_not_edit", [])
     high_risk_patterns = (dev_profile or {}).get("high_risk", [])
     formal_patterns = list((dev_profile or {}).get("formal_watch", [])) + list(BUILTIN_VERIFICATION_PATTERNS)
 
-    file_line_limit = DEFAULT_FILE_LINE_LIMIT
-    if dev_profile and dev_profile.get("file_limit"):
-        m = re.search(r"\d+", dev_profile["file_limit"][0])
-        if m:
-            file_line_limit = int(m.group(0))
+    do_not_edit_hits = [f for f in all_changed_files if _match_any_glob(f, do_not_edit_patterns)]
+    high_risk_hits = [f for f in all_changed_files if _match_any_glob(f, high_risk_patterns)]
+    formal_asset_hits = [f for f in all_changed_files if _match_any_glob(f, formal_patterns)]
+    policy_or_ci_hits = sorted(set(
+        [f for f in all_changed_files if _match_any_glob(f, POLICY_AND_CI_PATTERNS)] + submodule_hits
+    ))
 
-    do_not_edit_hits: list[str] = []
-    high_risk_hits: list[str] = []
-    formal_asset_hits: list[str] = []
-    file_bloat_hits: list[dict[str, Any]] = []
-
-    total_code_lines = 0
-    for rel in all_changed_files:
-        if _match_any_glob(rel, do_not_edit_patterns):
-            do_not_edit_hits.append(rel)
-        if _match_any_glob(rel, high_risk_patterns):
-            high_risk_hits.append(rel)
-        if _match_any_glob(rel, formal_patterns):
-            formal_asset_hits.append(rel)
-
-        ext = Path(rel).suffix.lower()
-        is_code = ext not in DATA_OR_DOC_EXTS
-        adds, dels, is_bin = numstat_combined.get(rel, (0, 0, False))
-        if is_code and not is_bin:
-            total_code_lines += adds + dels
-            full = root / rel
-            if full.is_file() and not full.is_symlink():
-                try:
-                    raw = full.read_bytes()
-                    if b"\x00" not in raw:
-                        line_count = len(raw.splitlines())
-                        if rel in tree["untracked"] and adds == 0 and dels == 0:
-                            total_code_lines += line_count
-                        net_growth = adds - dels
-                        if rel in tree["untracked"] and line_count > DEFAULT_NEW_FILE_LINE_LIMIT:
-                            file_bloat_hits.append({"file": rel, "lines": line_count, "reason": "new_file_bloat"})
-                        elif line_count > file_line_limit and net_growth >= GROWTH_NET_LINES_THRESHOLD:
-                            file_bloat_hits.append({
-                                "file": rel,
-                                "lines": line_count,
-                                "net_growth": net_growth,
-                                "reason": "existing_file_bloat",
-                            })
-                except OSError:
-                    pass
-
-    # Compute Ship risk brake recommendation
+    # Blockers, Risk Brakes (code/security), and Capability Limits (platform)
     preflight_blockers: list[str] = []
-    ship_brake_reasons: list[str] = []
+    risk_brakes: list[str] = []
+    capability_limits: list[str] = []
 
     if in_progress_ops:
         preflight_blockers.append(f"in_progress_git_ops:{','.join(in_progress_ops)}")
@@ -801,45 +1121,58 @@ def collect_preflight(
         preflight_blockers.append(f"unmerged_conflicts:{len(tree['unmerged'])}")
     if sensitive_files:
         preflight_blockers.append(f"sensitive_files:{len(sensitive_files)}")
-    if secret_pattern_hits:
-        preflight_blockers.append(f"secret_pattern_hits:{len(secret_pattern_hits)}")
+    if all_secret_hits:
+        preflight_blockers.append(f"secret_pattern_hits:{len(all_secret_hits)}")
     if do_not_edit_hits:
         preflight_blockers.append(f"do_not_edit_hit:{len(do_not_edit_hits)}")
+    if scan_incomplete:
+        preflight_blockers.append(f"scan_incomplete:{len(scan_incomplete)}")
 
+    if not has_commits:
+        risk_brakes.append("initial_repo_no_commits")
+    if detached_head:
+        risk_brakes.append("detached_head")
+    if not base_resolved and has_commits:
+        risk_brakes.append("base_ref_unresolved")
+    if profile_trust == "untrusted_working_tree":
+        risk_brakes.append("untrusted_dev_profile")
+    if profile_conflicts:
+        risk_brakes.extend(profile_conflicts)
+    if policy_or_ci_hits:
+        risk_brakes.append(f"policy_ci_or_submodule:{len(policy_or_ci_hits)}")
     if high_risk_hits:
-        ship_brake_reasons.append(f"high_risk_paths:{len(high_risk_hits)}")
+        risk_brakes.append(f"high_risk_paths:{len(high_risk_hits)}")
     if formal_asset_hits:
-        ship_brake_reasons.append(f"verification_or_formal_assets:{len(formal_asset_hits)}")
-    if file_bloat_hits:
-        ship_brake_reasons.append(f"file_bloat:{len(file_bloat_hits)}")
+        risk_brakes.append(f"verification_or_formal_assets:{len(formal_asset_hits)}")
     if len(all_changed_files) > max_ship_files:
-        ship_brake_reasons.append(f"changed_files_gt_{max_ship_files}:{len(all_changed_files)}")
-    if total_code_lines > max_ship_lines:
-        ship_brake_reasons.append(f"changed_code_lines_gt_{max_ship_lines}:{total_code_lines}")
-    if large_files:
-        ship_brake_reasons.append(f"large_files:{len(large_files)}")
+        risk_brakes.append(f"changed_files_gt_{max_ship_files}:{len(all_changed_files)}")
+    if total_churn_lines > max_ship_lines:
+        risk_brakes.append(f"changed_lines_gt_{max_ship_lines}:{total_churn_lines}")
+    if all_large_files:
+        risk_brakes.append(f"large_files:{len(all_large_files)}")
     if junk_files:
-        ship_brake_reasons.append(f"junk_files:{len(junk_files)}")
-    if crlf_flip_files:
-        ship_brake_reasons.append(f"crlf_whole_file_flip:{len(crlf_flip_files)}")
+        risk_brakes.append(f"junk_files:{len(junk_files)}")
+    if eol_mismatch_files:
+        risk_brakes.append(f"eol_mismatch:{len(eol_mismatch_files)}")
+
     if remote_info["platform"] != "github":
-        ship_brake_reasons.append(f"non_github_platform:{remote_info['platform']}")
+        capability_limits.append(f"non_github_platform:{remote_info['platform']}")
     elif not available_clis["gh"]:
-        ship_brake_reasons.append("gh_cli_missing")
+        capability_limits.append("gh_cli_missing")
 
     has_publishable = bool(dirty_files or ahead_base > 0)
-    if not has_publishable and not preflight_blockers:
+    if preflight_blockers:
+        ship_recommendation = "SCAN_INCOMPLETE" if scan_incomplete and len(preflight_blockers) == 1 else "BLOCK_PREFLIGHT"
+    elif not has_publishable:
         ship_recommendation = "NOTHING_TO_PUBLISH"
-    elif preflight_blockers:
-        ship_recommendation = "BLOCK_PREFLIGHT"
-    elif ship_brake_reasons:
+    elif risk_brakes or capability_limits:
         ship_recommendation = "STOP_AT_PR_AND_REVIEW"
     else:
         ship_recommendation = "AUTO_SHIP_ELIGIBLE"
 
     merged_branches = (
         list_merged_local_branches(root, base_ref, default_branch, current_branch, worktrees)
-        if list_merged
+        if list_merged and base_resolved
         else []
     )
 
@@ -850,11 +1183,12 @@ def collect_preflight(
         "repository": {
             "current_branch": current_branch,
             "detached_head": detached_head,
-            "head_oid": head_oid,
+            "head_oid": head_oid_full,
             "has_commits": has_commits,
             "default_branch": default_branch,
             "base_ref": base_ref,
-            "on_default_branch": bool(current_branch and current_branch == default_branch),
+            "base_resolved": base_resolved,
+            "on_default_branch": bool(current_branch and default_branch and current_branch == default_branch),
             "is_secondary_worktree": is_secondary_worktree,
             "base_checked_out_elsewhere": base_checked_out_elsewhere,
             "in_progress_ops": in_progress_ops,
@@ -868,28 +1202,39 @@ def collect_preflight(
         },
         "remote": {
             "name": remote,
-            "url": remote_url,
-            **remote_info,
+            "url": remote_info["sanitized_url"],
+            "push_url": push_remote_info["sanitized_url"],
+            "push_url_differs": push_remote_info["sanitized_url"] != remote_info["sanitized_url"],
+            "platform": remote_info["platform"],
+            "host": remote_info["host"],
+            "repo_path": remote_info["repo_path"],
+            "host_qualified_repo": remote_info["host_qualified_repo"],
+            "web_base": remote_info["web_base"],
             "pr_create_url": pr_create_url,
             "available_clis": available_clis,
         },
         "changes": {
             **tree,
-            "branch_changed_files": branch_changed_files,
+            "has_preexisting_staged": bool(tree["staged"]),
+            "push_history_files": push_touched_files,
             "all_changed_files": all_changed_files,
             "changed_file_count": len(all_changed_files),
-            "changed_code_lines": total_code_lines,
+            "changed_churn_lines": total_churn_lines,
             "has_publishable_changes": has_publishable,
         },
         "hygiene": {
             "sensitive_files": sensitive_files,
-            "secret_pattern_hits": secret_pattern_hits,
-            "large_files": large_files,
+            "secret_pattern_hits": all_secret_hits,
+            "large_files": all_large_files,
             "junk_files": sorted(set(junk_files)),
-            "crlf_flip_files": crlf_flip_files,
+            "eol_mismatch_files": eol_mismatch_files,
+            "whitespace_only_files": whitespace_only_files,
+            "scan_incomplete": scan_incomplete,
         },
         "profile": {
             "otto_dev": dev_profile,
+            "profile_trust": profile_trust,
+            "profile_conflicts": profile_conflicts,
             "ci_workflows": ci_workflows,
             "has_ci_workflows": bool(ci_workflows),
             "validation_manifests": validation_manifests,
@@ -897,16 +1242,14 @@ def collect_preflight(
         "risk": {
             "do_not_edit_hits": do_not_edit_hits,
             "high_risk_hits": high_risk_hits,
+            "policy_or_ci_hits": policy_or_ci_hits,
             "formal_asset_hits": formal_asset_hits,
-            "file_bloat_hits": file_bloat_hits,
+            "submodule_hits": submodule_hits,
             "preflight_blockers": preflight_blockers,
-            "ship_brake_reasons": ship_brake_reasons,
+            "risk_brakes": risk_brakes,
+            "capability_limits": capability_limits,
             "ship_recommendation": ship_recommendation,
-            "recommend_code_review": ship_recommendation == "STOP_AT_PR_AND_REVIEW"
-            and any(
-                r.startswith(("high_risk_paths:", "verification_or_formal_assets:", "file_bloat:", "changed_"))
-                for r in ship_brake_reasons
-            ),
+            "recommend_code_review": bool(risk_brakes) and ship_recommendation == "STOP_AT_PR_AND_REVIEW",
         },
         "merged_local_branches": merged_branches,
     }
@@ -923,33 +1266,33 @@ def format_human(report: dict[str, Any]) -> str:
     risk = report["risk"]
     prof = report["profile"]
 
+    clis = ", ".join(k for k, v in rem["available_clis"].items() if v) or "none"
     lines = [
         f"Workspace : {report['workspace']}",
-        f"Branch    : {repo['current_branch'] or '(detached)'} @ {repo['head_oid'] or '(no commits)'} "
-        f"(base: {repo['base_ref']}, ahead +{repo['ahead_of_base']} / behind -{repo['behind_base']})",
+        f"Branch    : {repo['current_branch'] or '(detached)'} @ {repo['head_oid'][:12] or '(no commits)'} "
+        f"(base: {repo['base_ref'] or 'unresolved'}, ahead +{repo['ahead_of_base']} / behind -{repo['behind_base']})",
         f"Worktree  : {'secondary' if repo['is_secondary_worktree'] else 'primary'}"
         + (" [base checked out elsewhere]" if repo["base_checked_out_elsewhere"] else ""),
-        f"Remote    : {rem['platform']} ({rem['repo_path'] or rem['url'] or 'none'}) | CLIs: "
-        + ", ".join(k for k, v in rem["available_clis"].items() if v)
-        if any(rem["available_clis"].values())
-        else f"Remote    : {rem['platform']} ({rem['repo_path'] or rem['url'] or 'none'}) | CLIs: none",
+        f"Remote    : {rem['platform']} ({rem['host_qualified_repo'] or rem['url'] or 'none'}) | CLIs: {clis}",
         f"Changes   : staged={len(chg['staged'])}, unstaged={len(chg['unstaged'])}, "
         f"untracked={len(chg['untracked'])}, unmerged={len(chg['unmerged'])}, "
-        f"total_files={chg['changed_file_count']}, code_lines={chg['changed_code_lines']}",
+        f"total_files={chg['changed_file_count']}, churn_lines={chg['changed_churn_lines']}",
         f"CI / Prof : ci_workflows={len(prof['ci_workflows'])}, "
-        f"otto_dev={prof['otto_dev']['source'] if prof['otto_dev'] else 'none'}",
+        f"otto_dev={prof['otto_dev']['source'] if prof['otto_dev'] else 'none'} ({prof['profile_trust']})",
         f"Ship Gate : {risk['ship_recommendation']}",
     ]
     if risk["preflight_blockers"]:
         lines.append(f"  [BLOCKERS] {', '.join(risk['preflight_blockers'])}")
-    if risk["ship_brake_reasons"]:
-        lines.append(f"  [BRAKES]   {', '.join(risk['ship_brake_reasons'])}")
+    if risk["risk_brakes"]:
+        lines.append(f"  [RISK]     {', '.join(risk['risk_brakes'])}")
+    if risk["capability_limits"]:
+        lines.append(f"  [PLATFORM] {', '.join(risk['capability_limits'])}")
     if risk["recommend_code_review"]:
         lines.append("  [ADVICE]   Recommend stopping at PR and running otto-code-review before merge.")
-    if hyg["crlf_flip_files"]:
-        lines.append(f"  [CRLF]     {', '.join(hyg['crlf_flip_files'])}")
-    if hyg["junk_files"]:
-        lines.append(f"  [JUNK]     {', '.join(hyg['junk_files'])}")
+    if hyg["eol_mismatch_files"]:
+        lines.append(f"  [EOL]      {', '.join(hyg['eol_mismatch_files'])}")
+    if hyg["whitespace_only_files"]:
+        lines.append(f"  [WSPACE]   {', '.join(hyg['whitespace_only_files'])}")
     if report["merged_local_branches"]:
         lines.append(f"  [MERGED]   {', '.join(report['merged_local_branches'])}")
     return "\n".join(lines)
@@ -957,34 +1300,15 @@ def format_human(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read-only Git preflight check for otto-git (platform, otto-dev profile, hygiene, and ship risk gates)."
+        description="Read-only, fail-closed Git preflight check for otto-git v1.1.0."
     )
     parser.add_argument("--workspace", default=".", help="Target repository directory (default: current directory)")
-    parser.add_argument("--base", help="Explicit base branch name (default: auto-detected from remote HEAD)")
+    parser.add_argument("--base", help="Explicit base branch or ref (default: remote HEAD or main/master)")
     parser.add_argument("--remote", default="origin", help="Remote name to inspect (default: origin)")
-    parser.add_argument(
-        "--max-file-mb",
-        type=float,
-        default=DEFAULT_MAX_FILE_MB,
-        help=f"Warn when a changed file exceeds this size in MB (default: {DEFAULT_MAX_FILE_MB})",
-    )
-    parser.add_argument(
-        "--max-ship-files",
-        type=int,
-        default=DEFAULT_MAX_SHIP_FILES,
-        help=f"Auto-ship file count brake threshold (default: {DEFAULT_MAX_SHIP_FILES})",
-    )
-    parser.add_argument(
-        "--max-ship-lines",
-        type=int,
-        default=DEFAULT_MAX_SHIP_LINES,
-        help=f"Auto-ship changed code lines brake threshold (default: {DEFAULT_MAX_SHIP_LINES})",
-    )
-    parser.add_argument(
-        "--list-merged-branches",
-        action="store_true",
-        help="Also list local branches already merged into base (excluding protected/checked-out branches)",
-    )
+    parser.add_argument("--max-file-mb", type=float, default=DEFAULT_MAX_FILE_MB, help=f"Large blob threshold in MB (default: {DEFAULT_MAX_FILE_MB})")
+    parser.add_argument("--max-ship-files", type=int, default=DEFAULT_MAX_SHIP_FILES, help=f"Changed file brake threshold (default: {DEFAULT_MAX_SHIP_FILES})")
+    parser.add_argument("--max-ship-lines", type=int, default=DEFAULT_MAX_SHIP_LINES, help=f"Changed churn lines brake threshold (default: {DEFAULT_MAX_SHIP_LINES})")
+    parser.add_argument("--list-merged-branches", action="store_true", help="List local branches verified as strict ancestors of base_ref")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
 
@@ -992,15 +1316,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     args = build_parser().parse_args(argv)
-    report = collect_preflight(
-        Path(args.workspace),
-        base=args.base,
-        remote=args.remote,
-        max_file_mb=args.max_file_mb,
-        max_ship_files=args.max_ship_files,
-        max_ship_lines=args.max_ship_lines,
-        list_merged=args.list_merged_branches,
-    )
+    try:
+        report = collect_preflight(
+            Path(args.workspace),
+            base=args.base,
+            remote=args.remote,
+            max_file_mb=args.max_file_mb,
+            max_ship_files=args.max_ship_files,
+            max_ship_lines=args.max_ship_lines,
+            list_merged=args.list_merged_branches,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err = {"contract_version": CONTRACT_VERSION, "status": "ERROR", "detail": sanitize_text(str(exc))}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[ERROR] {err['detail']}", file=sys.stderr)
+        return 1
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

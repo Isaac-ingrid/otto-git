@@ -10,7 +10,7 @@
   <!-- Header -->
   <g id="wf-header" transform="translate(46 40)">
     <text x="0" y="10" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.0">执行轨道与安全边界 · EXECUTION RAIL</text>
-    <text x="0" y="46" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700">先体检后动仓，命中风险停在 PR，强校验 MERGED 再回主干</text>
+    <text x="0" y="46" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700">可信基线预检，风险停在 PR，纯净化锁头合入</text>
   </g>
   <line x1="46" y1="100" x2="1154" y2="100" stroke="#212B27" stroke-width="1"/>
 
@@ -20,10 +20,10 @@
     <text x="22" y="34" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">01 · 只读前置体检</text>
     <text x="22" y="66" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">git_preflight.py</text>
 
-    <text x="22" y="106" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 识别平台、主干与 Worktree</text>
-    <text x="22" y="136" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 读取 AGENTS.md otto-dev</text>
-    <text x="22" y="166" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 扫描密钥、大文件与 CRLF</text>
-    <text x="22" y="196" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 标出禁改、高风险与膨胀</text>
+    <text x="22" y="106" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 从可信基线读 otto-dev</text>
+    <text x="22" y="136" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 分扫暂存区与待推历史</text>
+    <text x="22" y="166" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 标出策略、CI 与子模块</text>
+    <text x="22" y="196" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• 脱敏 URL、失败即阻断</text>
 
     <rect x="22" y="216" width="286" height="32" rx="8" fill="#2B1715"/>
     <text x="165" y="238" text-anchor="middle" fill="#F28A7B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">命中阻断项以退出码 2 拦截</text>
@@ -38,13 +38,13 @@
   <!-- Stage 2 -->
   <g id="stage-modes" transform="translate(432 118)">
     <rect x="0" y="0" width="336" height="264" rx="14" fill="#1D2622"/>
-    <text x="22" y="34" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · 模式与停止边界</text>
-    <text x="22" y="66" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">按意图精准收口</text>
+    <text x="22" y="34" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · 显式授权与停止边界</text>
+    <text x="22" y="66" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">按授权精准收口</text>
 
-    <text x="22" y="106" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Commit：本地原子提交即停</text>
-    <text x="22" y="136" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• PR：推分支建英文 PR/MR</text>
-    <text x="22" y="166" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Ship：带风险刹车端到端</text>
-    <text x="22" y="196" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Sync：快进同步与安全清理</text>
+    <text x="22" y="106" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Commit：核对完整暂存区</text>
+    <text x="22" y="136" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• PR：隔离组装并建英文 PR</text>
+    <text x="22" y="166" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Ship：显式授权才自动合</text>
+    <text x="22" y="196" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">• Sync / Clean / Recover</text>
 
     <rect x="22" y="216" width="292" height="32" rx="8" fill="#151C19"/>
     <text x="168" y="238" text-anchor="middle" fill="#C7D3CC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">个人仓直推仅在显式授权时触发</text>
@@ -71,9 +71,9 @@
     <rect x="20" y="156" width="290" height="90" rx="10" fill="#142A22"/>
     <text x="34" y="182" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">低风险 GitHub PR</text>
     <text x="34" y="208" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">wait_and_merge.py 锁头合入</text>
-    <text x="34" y="234" fill="#90A198" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">核验 MERGED 并安全回主干</text>
+    <text x="34" y="234" fill="#90A198" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">确认 MERGED 或 QUEUED</text>
   </g>
 
   <!-- Footer -->
-  <text x="46" y="414" fill="#90A198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">禁止 force push  ·  禁止 reset --hard  ·  禁止 --no-verify  ·  可选 --probe-vercel</text>
+  <text x="46" y="414" fill="#90A198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">零写 --dry-run  ·  不自动删分支  ·  全局硬超时  ·  可选纯诊断 --probe-vercel</text>
 </svg>

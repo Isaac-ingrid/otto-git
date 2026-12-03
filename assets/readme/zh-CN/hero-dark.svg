@@ -59,7 +59,7 @@
     <g transform="translate(26 222)">
       <rect x="0" y="0" width="516" height="62" rx="10" fill="#142A22"/>
       <text x="16" y="26" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">低风险直合 · VERIFIED MERGED</text>
-      <text x="16" y="50" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">CI 启动等待、锁头合入、Worktree 安全回主干</text>
+      <text x="16" y="50" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">全局超时、完整 40 位 SHA 锁头、零删枝副作用</text>
     </g>
 
     <!-- Footer telemetry line -->
