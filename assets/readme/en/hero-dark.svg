@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="404" viewBox="0 0 1200 404"
+     role="img" aria-labelledby="og-hero-en-dark-title og-hero-en-dark-desc">
+  <title id="og-hero-en-dark-title">otto-git — Multi-mode, risk-braked Git workflow skill</title>
+  <desc id="og-hero-en-dark-desc">Editorial hero for otto-git showing 4 workflow modes on the left and a release gate readout card on the right illustrating BLOCK_PREFLIGHT, STOP AT PR handoff to otto-code-review, and verified AUTO SHIP merge.</desc>
+
+  <!-- Outer mineral paper frame -->
+  <rect x="1" y="1" width="1198" height="402" rx="22" fill="#0E1311" stroke="#242E2A" stroke-width="1.5"/>
+
+  <!-- Architectural hairlines on left column -->
+  <line x1="54" y1="74" x2="544" y2="74" stroke="#212B27" stroke-width="1"/>
+  <line x1="54" y1="312" x2="544" y2="312" stroke="#212B27" stroke-width="1"/>
+
+  <!-- Left: Editorial Typography -->
+  <g id="hero-copy" transform="translate(54 44)">
+    <text x="0" y="12" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.0">4 MODES  |  RISK-BRAKED SHIP  |  ZERO-DEP</text>
+
+    <text x="0" y="98" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="52" font-weight="750" letter-spacing="-1.4">otto-git</text>
+
+    <text x="0" y="150" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="500">Preflight guards, multi-host PRs,</text>
+    <text x="0" y="182" fill="#F0F5F2" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="500">and head-locked verified merges.</text>
+
+    <text x="0" y="228" fill="#90A198" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">Auto-ship clean low-risk diffs on GitHub;</text>
+    <text x="0" y="254" fill="#90A198" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">brake at PR and hand off high risk to review.</text>
+
+    <!-- Mode rail stamp -->
+    <g transform="translate(0 286)">
+      <rect x="0" y="0" width="108" height="32" rx="16" fill="#F0F5F2"/>
+      <text x="54" y="21" text-anchor="middle" fill="#0E1311" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">4 Modes</text>
+      <text x="126" y="22" fill="#C7D3CC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">commit | pr | ship | sync</text>
+    </g>
+  </g>
+
+  <!-- Right: Single Elevated Release Gate Sheet -->
+  <g id="hero-gate-sheet" transform="translate(578 30)">
+    <rect x="0" y="0" width="568" height="344" rx="16" fill="#151C19" stroke="#36453E" stroke-width="1.5"/>
+
+    <!-- Card header -->
+    <text x="26" y="38" fill="#F0F5F2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.8">SHIP GATE READOUT</text>
+    <rect x="372" y="18" width="170" height="28" rx="14" fill="#1D2622"/>
+    <text x="457" y="37" text-anchor="middle" fill="#C7D3CC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">PY 3.10+ STDLIB</text>
+    <line x1="26" y1="58" x2="542" y2="58" stroke="#212B27" stroke-width="1"/>
+
+    <!-- Gate Row 1: BLOCK -->
+    <g transform="translate(26 74)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#2B1715"/>
+      <text x="16" y="26" fill="#F28A7B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">BLOCK_PREFLIGHT</text>
+      <text x="16" y="50" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">Secrets, .env, conflicts, or do_not_edit paths</text>
+    </g>
+
+    <!-- Gate Row 2: BRAKE -->
+    <g transform="translate(26 148)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#2A2011"/>
+      <text x="16" y="26" fill="#F2B963" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">STOP AT PR -&gt; otto-code-review</text>
+      <text x="16" y="50" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">High-risk, &gt;400 lines, non-GitHub, or big self-heal</text>
+    </g>
+
+    <!-- Gate Row 3: AUTO SHIP -->
+    <g transform="translate(26 222)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#142A22"/>
+      <text x="16" y="26" fill="#62D4A6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">AUTO_SHIP -&gt; VERIFIED MERGED</text>
+      <text x="16" y="50" fill="#C7D3CC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">CI settle grace, head-commit lock, worktree sync</text>
+    </g>
+
+    <!-- Footer telemetry line -->
+    <line x1="26" y1="300" x2="542" y2="300" stroke="#212B27" stroke-width="1"/>
+    <text x="26" y="326" fill="#90A198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">GitHub | GitLab | Gitee | Self-hosted | English PR</text>
+  </g>
+</svg>

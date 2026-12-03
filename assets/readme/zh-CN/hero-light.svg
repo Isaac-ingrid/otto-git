@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="404" viewBox="0 0 1200 404"
+     role="img" aria-labelledby="og-hero-zh-light-title og-hero-zh-light-desc">
+  <title id="og-hero-zh-light-title">otto-git — 多模式、带风险刹车与跨平台安全护栏的 Git 工作流 Skill</title>
+  <desc id="og-hero-zh-light-desc">otto-git 首屏总览图：左侧展示四模式定位与非破坏性原则，右侧以白色闸门读数卡展示预检阻断、命中风险自动停在 PR 并建议联动 otto-code-review，以及低风险锁头校验合入。</desc>
+
+  <!-- Outer mineral paper frame -->
+  <rect x="1" y="1" width="1198" height="402" rx="22" fill="#F6F8F7" stroke="#DCE3DF" stroke-width="1.5"/>
+
+  <!-- Architectural hairlines on left column -->
+  <line x1="54" y1="74" x2="544" y2="74" stroke="#E3E9E6" stroke-width="1"/>
+  <line x1="54" y1="312" x2="544" y2="312" stroke="#E3E9E6" stroke-width="1"/>
+
+  <!-- Left: Editorial Typography -->
+  <g id="hero-copy" transform="translate(54 44)">
+    <text x="0" y="12" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.0">四模式路由  |  风险刹车  |  跨平台零依赖</text>
+
+    <text x="0" y="98" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="52" font-weight="750" letter-spacing="-1.4">otto-git</text>
+
+    <text x="0" y="150" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="24" font-weight="500">先做只读预检，再按风险分流，</text>
+    <text x="0" y="184" fill="#141C18" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="24" font-weight="500">低风险锁头合入，高风险停在 PR。</text>
+
+    <text x="0" y="230" fill="#52615A" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">覆盖 Commit、PR、Ship 与 Sync &amp; Clean；</text>
+    <text x="0" y="258" fill="#52615A" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">复用 otto-dev 规则，默认英文提交且无 AI 署名。</text>
+
+    <!-- Mode rail stamp -->
+    <g transform="translate(0 286)">
+      <rect x="0" y="0" width="96" height="32" rx="16" fill="#141C18"/>
+      <text x="48" y="21" text-anchor="middle" fill="#F6F8F7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">4 模式</text>
+      <text x="114" y="22" fill="#2E3A34" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">commit | pr | ship | sync</text>
+    </g>
+  </g>
+
+  <!-- Right: Single Elevated Release Gate Sheet -->
+  <g id="hero-gate-sheet" transform="translate(578 30)">
+    <rect x="0" y="0" width="568" height="344" rx="16" fill="#FFFFFF" stroke="#1B2420" stroke-width="1.5"/>
+
+    <!-- Card header -->
+    <text x="26" y="38" fill="#141C18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.8">发布闸门读数 · SHIP GATE</text>
+    <rect x="372" y="18" width="170" height="28" rx="14" fill="#EAF0ED"/>
+    <text x="457" y="37" text-anchor="middle" fill="#2E3A34" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">PY 3.10+ 标准库</text>
+    <line x1="26" y1="58" x2="542" y2="58" stroke="#E3E9E6" stroke-width="1"/>
+
+    <!-- Gate Row 1: BLOCK -->
+    <g transform="translate(26 74)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#FCECE9"/>
+      <text x="16" y="26" fill="#A63124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">预检阻断 · BLOCK_PREFLIGHT</text>
+      <text x="16" y="50" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">拦截密钥、.env、未解冲突与禁改目录</text>
+    </g>
+
+    <!-- Gate Row 2: BRAKE -->
+    <g transform="translate(26 148)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#FDF4E3"/>
+      <text x="16" y="26" fill="#8A4E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">风险刹车 -&gt; 停在 PR 并建议 otto-code-review</text>
+      <text x="16" y="50" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">高风险目录、&gt;400 行、非 GitHub 或越界自愈</text>
+    </g>
+
+    <!-- Gate Row 3: AUTO SHIP -->
+    <g transform="translate(26 222)">
+      <rect x="0" y="0" width="516" height="62" rx="10" fill="#E6F3EE"/>
+      <text x="16" y="26" fill="#1D5B47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">低风险直合 · VERIFIED MERGED</text>
+      <text x="16" y="50" fill="#2E3A34" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">CI 启动等待、锁头合入、Worktree 安全回主干</text>
+    </g>
+
+    <!-- Footer telemetry line -->
+    <line x1="26" y1="300" x2="542" y2="300" stroke="#E3E9E6" stroke-width="1"/>
+    <text x="26" y="326" fill="#52615A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">GitHub | GitLab | Gitee | 自建远端 | 英文 PR</text>
+  </g>
+</svg>
