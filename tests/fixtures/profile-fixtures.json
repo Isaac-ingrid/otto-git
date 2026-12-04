@@ -121,6 +121,52 @@
         "empty_profile_section:AGENTS.md:1"
       ],
       "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "unclosed_backtick_preserves_prior_valid_and_flags_syntax_error",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: `ok/**`, `a/**, b/**\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "do_not_edit": ["ok/**"]
+      },
+      "expected_diagnostic_prefixes": [
+        "invalid_do_not_edit:unclosed_backtick:`a/**, b/**"
+      ],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "`a/**, b/**", "reason": "unclosed_backtick"}
+      ]
+    },
+    {
+      "id": "unclosed_backtick_alone_flags_syntax_error",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: `a/**, b/**\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1"
+      },
+      "expected_diagnostic_prefixes": [
+        "invalid_do_not_edit:unclosed_backtick:`a/**, b/**"
+      ],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "`a/**, b/**", "reason": "unclosed_backtick"}
+      ]
+    },
+    {
+      "id": "mixed_backtick_and_bare_text_preserves_spans_and_flags_unconsumed",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: `a/**` b/**, c/** `d/**`\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "do_not_edit": ["a/**", "d/**"]
+      },
+      "expected_diagnostic_prefixes": [
+        "invalid_do_not_edit:unconsumed_bare_text:b/**",
+        "invalid_do_not_edit:unconsumed_bare_text:c/**"
+      ],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "b/**", "reason": "unconsumed_bare_text"},
+        {"pattern": "c/**", "reason": "unconsumed_bare_text"}
+      ]
     }
   ],
   "file_limit_cases": [
@@ -253,6 +299,9 @@
     {"id": "parent_traversal_start", "pattern": "../secret/**", "expected_reason": "parent_traversal"},
     {"id": "parent_traversal_middle", "pattern": "src/../../etc/**", "expected_reason": "parent_traversal"},
     {"id": "unclosed_bracket", "pattern": "src/[abc", "expected_reason": "unclosed_bracket"},
+    {"id": "cross_segment_bracket", "pattern": "src/[x/y]", "expected_reason": "unclosed_bracket"},
+    {"id": "empty_bracket_class", "pattern": "src/[]", "expected_reason": "unclosed_bracket"},
+    {"id": "valid_leading_close_bracket_class", "pattern": "src/[]a].py", "expected_reason": null},
     {"id": "valid_character_class_accepted", "pattern": "src/[ab].py", "expected_reason": null},
     {"id": "valid_segment_double_dot_accepted", "pattern": "src/foo..bar/**", "expected_reason": null}
   ],

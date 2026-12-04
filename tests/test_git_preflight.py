@@ -467,6 +467,61 @@ class GitPreflightV11Tests(unittest.TestCase):
             self.assertIn("explicit_base_unresolved", report_bad_base["profile"]["profile_diagnostics"])
             self.assertEqual(report_bad_base["profile"]["profile_trust"], "untrusted_working_tree")
 
+    def test_unclosed_backtick_and_oversized_trusted_profile_fail_closed(self) -> None:
+        # 1. Unclosed backtick on do-not-edit must hard-block Fail-Closed while keeping prior valid rules
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / "AGENTS.md").write_text(
+                "## otto-dev\n- do-not-edit: `ok/**`, `a/**, b/**\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "chore: init")
+            (root / "app.py").write_text("v = 2\n", encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = gp.main(["--workspace", str(root), "--json"])
+            self.assertEqual(code, 2)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+            self.assertEqual(rep["profile"]["otto_dev"]["do_not_edit"], ["ok/**"])
+            self.assertEqual(
+                rep["profile"]["invalid_do_not_edit"],
+                [{"pattern": "`a/**, b/**", "reason": "unclosed_backtick"}],
+            )
+            self.assertIn("invalid_do_not_edit:1", rep["risk"]["preflight_blockers"])
+
+        # 2. Oversized trusted AGENTS.md (>200KB) must NOT silently truncate or fall back to working tree
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp2:
+            root2 = Path(tmp2)
+            _init_repo(root2)
+            padding = ("# filler line for profile size cap test\n" * 6000)
+            (root2 / "AGENTS.md").write_text(
+                "## otto-dev\n" + padding + "- do-not-edit: `locked/**`\n",
+                encoding="utf-8",
+            )
+            (root2 / "app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(root2, "add", ".")
+            _git(root2, "commit", "-m", "chore: oversized profile")
+
+            # Working tree replaces AGENTS.md with tiny relaxed profile — must NOT mask trusted overflow!
+            (root2 / "AGENTS.md").write_text("## otto-dev\n- quick-test: `echo ok`\n", encoding="utf-8")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                code2 = gp.main(["--workspace", str(root2), "--json"])
+            self.assertEqual(code2, 2)
+            rep2 = json.loads(buf2.getvalue())
+            self.assertEqual(rep2["profile"]["profile_trust"], "trusted_base_ref_incomplete")
+            self.assertIn("profile_incomplete:1", rep2["risk"]["preflight_blockers"])
+            self.assertTrue(
+                any(d.startswith("profile_oversized:") for d in rep2["profile"]["profile_diagnostics"])
+            )
+            self.assertIn("working_tree_profile_modified", rep2["profile"]["profile_diagnostics"])
+            self.assertEqual(rep2["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
 
 if __name__ == "__main__":
     unittest.main()

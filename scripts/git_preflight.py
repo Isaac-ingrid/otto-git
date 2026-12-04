@@ -209,16 +209,22 @@ def validate_do_not_edit_pattern(pattern: str) -> str | None:
     norm_rel = LEADING_DOTSLASH_RE.sub("", norm_slashes)
     if not norm_rel or norm_rel == ".":
         return "empty_pattern"
-    i = 0
-    n = len(norm_rel)
-    while i < n:
-        if norm_rel[i] == "[":
-            close = norm_rel.find("]", i + 1)
-            if close == -1:
-                return "unclosed_bracket"
-            i = close + 1
-        else:
-            i += 1
+    for seg in norm_rel.split("/"):
+        i = 0
+        n = len(seg)
+        while i < n:
+            if seg[i] == "[":
+                j = i + 1
+                if j < n and seg[j] in {"!", "^"}:
+                    j += 1
+                if j < n and seg[j] == "]":
+                    j += 1
+                close = seg.find("]", j)
+                if close == -1:
+                    return "unclosed_bracket"
+                i = close + 1
+            else:
+                i += 1
     return None
 
 
@@ -285,10 +291,14 @@ def _match_any_glob(
     return [pat for pat in patterns if _match_glob(path, pat, case_sensitive=case_sensitive)]
 
 
-def _extract_profile_tokens(raw_rhs: str, key: str) -> list[str]:
+MAX_PROFILE_BYTES = 200_000
+
+
+def _extract_profile_tokens_with_errors(raw_rhs: str, key: str) -> tuple[list[str], list[dict[str, str]]]:
     rhs = raw_rhs.strip()
     if not rhs:
-        return []
+        return [], []
+    syntax_errors: list[dict[str, str]] = []
     if key in DEV_PROFILE_GLOB_KEYS:
         pieces: list[str] = []
         buf: list[str] = []
@@ -309,22 +319,47 @@ def _extract_profile_tokens(raw_rhs: str, key: str) -> list[str]:
             if not piece:
                 out.append("")
                 continue
-            if "`" in piece:
-                spans = DEV_PROFILE_CODE_RE.findall(piece)
-                if spans and piece.startswith("`") and piece.endswith("`"):
-                    out.extend(s.strip() for s in spans)
+            if "`" not in piece:
+                out.append(piece)
+                continue
+            pos = 0
+            n = len(piece)
+            while pos < n:
+                if piece[pos].isspace():
+                    pos += 1
                     continue
-                if spans:
-                    out.extend(s.strip() for s in spans)
-                    continue
-            out.append(piece)
-        return out
+                if piece[pos] == "`":
+                    close = piece.find("`", pos + 1)
+                    if close == -1:
+                        syntax_errors.append({"pattern": piece[pos:], "reason": "unclosed_backtick"})
+                        break
+                    out.append(piece[pos + 1 : close].strip())
+                    pos = close + 1
+                else:
+                    next_bt = piece.find("`", pos)
+                    if next_bt == -1:
+                        bare = piece[pos:].strip()
+                        if bare:
+                            syntax_errors.append({"pattern": bare, "reason": "unconsumed_bare_text"})
+                        break
+                    bare = piece[pos:next_bt].strip()
+                    if bare:
+                        syntax_errors.append({"pattern": bare, "reason": "unconsumed_bare_text"})
+                    pos = next_bt
+        return out, syntax_errors
 
     if "`" in rhs:
+        if rhs.count("`") % 2 != 0:
+            return [], [{"pattern": rhs, "reason": "unclosed_backtick"}]
         spans = DEV_PROFILE_CODE_RE.findall(rhs)
         if spans:
-            return [s.strip() for s in spans]
-    return [rhs]
+            return [s.strip() for s in spans], []
+    return [rhs], []
+
+
+def _extract_profile_tokens(raw_rhs: str, key: str) -> list[str]:
+    tokens, _ = _extract_profile_tokens_with_errors(raw_rhs, key)
+    return tokens
 
 
 def _parse_dev_profile_detailed(text: str, source_name: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -387,10 +422,10 @@ def _parse_dev_profile_detailed(text: str, source_name: str) -> tuple[dict[str, 
             if raw_label:
                 diagnostics.append(f"unknown_profile_key:{raw_label}")
             continue
-        tokens = _extract_profile_tokens(item.group(2), key)
+        tokens, syntax_errors = _extract_profile_tokens_with_errors(item.group(2), key)
 
         if key == "do_not_edit":
-            if not tokens:
+            if not tokens and not syntax_errors:
                 invalid_do_not_edit.append({"pattern": "", "reason": "empty_pattern"})
                 diagnostics.append("invalid_do_not_edit:empty_pattern")
                 continue
@@ -402,10 +437,15 @@ def _parse_dev_profile_detailed(text: str, source_name: str) -> tuple[dict[str, 
                     diagnostics.append(diag)
                 else:
                     values.setdefault(key, []).append(pat)
+            for serr in syntax_errors:
+                invalid_do_not_edit.append(serr)
+                diagnostics.append(f"invalid_do_not_edit:{serr['reason']}:{serr['pattern']}")
             continue
 
+        for serr in syntax_errors:
+            diagnostics.append(f"profile_syntax_error:{key}:{serr['reason']}:{serr['pattern']}")
         non_empty = [tok for tok in tokens if tok]
-        if not tokens or any(not tok for tok in tokens):
+        if (not tokens and not syntax_errors) or any(not tok for tok in tokens):
             if key == "file_limit":
                 diagnostics.append("invalid_file_limit:")
             else:
@@ -428,11 +468,39 @@ def _parse_dev_profile_text(text: str, source_name: str) -> dict[str, Any] | Non
     return profile
 
 
-def _read_file_from_ref(root: Path, ref: str, rel_path: str) -> str | None:
+def _read_profile_from_ref(root: Path, ref: str, rel_path: str) -> tuple[str | None, str]:
     proc = run_git_bytes(root, "show", f"{ref}:{rel_path}")
     if proc.returncode != 0:
-        return None
-    return proc.stdout[:200_000].decode("utf-8", errors="replace")
+        err_text = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+        if (
+            not err_text.strip()
+            or "does not exist" in err_text
+            or "exists on disk, but not in" in err_text
+            or "not in '" in err_text
+        ):
+            return None, "missing"
+        return None, "read_error"
+    if len(proc.stdout) > MAX_PROFILE_BYTES:
+        return None, "oversized"
+    return proc.stdout.decode("utf-8", errors="replace"), "ok"
+
+
+def _read_profile_from_worktree(path: Path) -> tuple[str | None, str]:
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return None, "missing"
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_PROFILE_BYTES + 1)
+    except OSError:
+        return None, "read_error"
+    if len(raw) > MAX_PROFILE_BYTES:
+        return None, "oversized"
+    return raw.decode("utf-8", errors="replace"), "ok"
+
+
+def _read_file_from_ref(root: Path, ref: str, rel_path: str) -> str | None:
+    text, status = _read_profile_from_ref(root, ref, rel_path)
+    return text if status == "ok" else None
 
 
 def load_dev_profile_with_meta(
@@ -440,40 +508,48 @@ def load_dev_profile_with_meta(
     base_ref: str | None,
     has_commits: bool,
 ) -> tuple[dict[str, Any] | None, str, list[str], dict[str, Any]]:
-    """Load otto-dev profile from trusted base ref first; collect diagnostics & invalid rules."""
+    """Load otto-dev profile from trusted base ref first; collect diagnostics, load errors & invalid rules."""
     trust = "none"
     found_profiles: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    load_errors: list[str] = []
 
     if has_commits and base_ref:
         for name in DEV_PROFILE_FILES:
-            text = _read_file_from_ref(root, base_ref, name)
-            if text is not None:
+            text, status = _read_profile_from_ref(root, base_ref, name)
+            if status in {"oversized", "read_error"}:
+                load_errors.append(f"profile_{status}:{base_ref}:{name}")
+            elif text is not None:
                 parsed, meta = _parse_dev_profile_detailed(text, f"{base_ref}:{name}")
                 if parsed:
                     found_profiles.append((name, parsed, meta))
-        if found_profiles:
+        if load_errors:
+            trust = "trusted_base_ref_incomplete"
+        elif found_profiles:
             trust = "trusted_base_ref"
 
-    if not found_profiles:
+    if not found_profiles and not load_errors:
         for name in DEV_PROFILE_FILES:
-            path = root / name
-            if not path.is_file() or path.is_symlink():
-                continue
-            try:
-                text = path.read_bytes()[:200_000].decode("utf-8", errors="replace")
-            except OSError:
-                continue
-            parsed, meta = _parse_dev_profile_detailed(text, name)
-            if parsed:
-                found_profiles.append((name, parsed, meta))
-        if found_profiles:
+            text, status = _read_profile_from_worktree(root / name)
+            if status in {"oversized", "read_error"}:
+                load_errors.append(f"profile_{status}:{name}")
+            elif text is not None:
+                parsed, meta = _parse_dev_profile_detailed(text, name)
+                if parsed:
+                    found_profiles.append((name, parsed, meta))
+        if load_errors:
+            trust = "untrusted_working_tree_incomplete"
+        elif found_profiles:
             trust = "untrusted_working_tree"
 
-    if not found_profiles:
-        return None, trust, [], {"diagnostics": [], "invalid_do_not_edit": []}
-
-    diagnostics: list[str] = []
+    diagnostics: list[str] = list(load_errors)
     invalid_do_not_edit: list[dict[str, str]] = []
+    if not found_profiles:
+        return None, trust, [], {
+            "diagnostics": diagnostics,
+            "invalid_do_not_edit": invalid_do_not_edit,
+            "load_errors": load_errors,
+        }
+
     for _, _, meta in found_profiles:
         for diag in meta.get("diagnostics", []):
             if diag not in diagnostics:
@@ -517,6 +593,7 @@ def load_dev_profile_with_meta(
     return merged, trust, conflicts, {
         "diagnostics": diagnostics,
         "invalid_do_not_edit": invalid_do_not_edit,
+        "load_errors": load_errors,
     }
 
 
@@ -1178,6 +1255,7 @@ def collect_preflight(
         root, profile_trust_ref, has_commits
     )
     profile_diagnostics: list[str] = list(profile_meta.get("diagnostics", []))
+    profile_load_errors: list[str] = list(profile_meta.get("load_errors", []))
     if base is not None and not base_resolved and "explicit_base_unresolved" not in profile_diagnostics:
         profile_diagnostics.append("explicit_base_unresolved")
     invalid_do_not_edit: list[dict[str, str]] = list(profile_meta.get("invalid_do_not_edit", []))
@@ -1312,7 +1390,7 @@ def collect_preflight(
                 pass
 
     # Risk evaluation from trusted policy
-    if profile_trust == "trusted_base_ref" and any(f in DEV_PROFILE_FILES for f in all_changed_files):
+    if profile_trust in {"trusted_base_ref", "trusted_base_ref_incomplete"} and any(f in DEV_PROFILE_FILES for f in all_changed_files):
         if "working_tree_profile_modified" not in profile_diagnostics:
             profile_diagnostics.append("working_tree_profile_modified")
 
@@ -1342,6 +1420,8 @@ def collect_preflight(
         preflight_blockers.append(f"secret_pattern_hits:{len(all_secret_hits)}")
     if invalid_do_not_edit:
         preflight_blockers.append(f"invalid_do_not_edit:{len(invalid_do_not_edit)}")
+    if profile_load_errors:
+        preflight_blockers.append(f"profile_incomplete:{len(profile_load_errors)}")
     if do_not_edit_hits:
         preflight_blockers.append(f"do_not_edit_hit:{len(do_not_edit_hits)}")
     if scan_incomplete:
@@ -1353,7 +1433,7 @@ def collect_preflight(
         risk_brakes.append("detached_head")
     if not base_resolved and has_commits:
         risk_brakes.append("base_ref_unresolved")
-    if profile_trust == "untrusted_working_tree":
+    if profile_trust in {"untrusted_working_tree", "untrusted_working_tree_incomplete"}:
         risk_brakes.append("untrusted_dev_profile")
     if profile_conflicts:
         risk_brakes.extend(profile_conflicts)
