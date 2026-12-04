@@ -508,10 +508,13 @@ class GitPreflightV11Tests(unittest.TestCase):
             _git(root2, "commit", "-m", "chore: oversized profile")
 
             # Working tree replaces AGENTS.md with tiny relaxed profile — must NOT mask trusted overflow!
+            # Also assert _read_bounded_git_blob is NOT called at all once ls-tree metadata sees >200KB.
             (root2 / "AGENTS.md").write_text("## otto-dev\n- quick-test: `echo ok`\n", encoding="utf-8")
             buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                code2 = gp.main(["--workspace", str(root2), "--json"])
+            with mock.patch.object(gp, "_read_bounded_git_blob", wraps=gp._read_bounded_git_blob) as blob_spy:
+                with contextlib.redirect_stdout(buf2):
+                    code2 = gp.main(["--workspace", str(root2), "--json"])
+                self.assertEqual(blob_spy.call_count, 0)
             self.assertEqual(code2, 2)
             rep2 = json.loads(buf2.getvalue())
             self.assertEqual(rep2["profile"]["profile_trust"], "trusted_base_ref_incomplete")
@@ -521,6 +524,12 @@ class GitPreflightV11Tests(unittest.TestCase):
             )
             self.assertIn("working_tree_profile_modified", rep2["profile"]["profile_diagnostics"])
             self.assertEqual(rep2["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
+            # Defense-in-depth: directly verify _read_bounded_git_blob stops at max_bytes + 1
+            oid = _git(root2, "rev-parse", "HEAD:AGENTS.md").stdout.strip()
+            text_capped, status_capped = gp._read_bounded_git_blob(root2, oid, max_bytes=64)
+            self.assertIsNone(text_capped)
+            self.assertEqual(status_capped, "oversized")
 
 
 if __name__ == "__main__":

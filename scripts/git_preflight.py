@@ -468,21 +468,76 @@ def _parse_dev_profile_text(text: str, source_name: str) -> dict[str, Any] | Non
     return profile
 
 
-def _read_profile_from_ref(root: Path, ref: str, rel_path: str) -> tuple[str | None, str]:
-    proc = run_git_bytes(root, "show", f"{ref}:{rel_path}")
-    if proc.returncode != 0:
-        err_text = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
-        if (
-            not err_text.strip()
-            or "does not exist" in err_text
-            or "exists on disk, but not in" in err_text
-            or "not in '" in err_text
-        ):
-            return None, "missing"
+def _read_bounded_git_blob(root: Path, oid: str, max_bytes: int = MAX_PROFILE_BYTES) -> tuple[str | None, str]:
+    try:
+        proc = subprocess.Popen(
+            ["git", "cat-file", "blob", oid],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError:
         return None, "read_error"
-    if len(proc.stdout) > MAX_PROFILE_BYTES:
-        return None, "oversized"
-    return proc.stdout.decode("utf-8", errors="replace"), "ok"
+    assert proc.stdout is not None and proc.stderr is not None
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < limit:
+            chunk = proc.stdout.read(min(65_536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        proc.stdout.close()
+        if total > max_bytes:
+            proc.stderr.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return None, "oversized"
+        proc.stderr.read()
+        proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            return None, "read_error"
+        return b"".join(chunks).decode("utf-8", errors="replace"), "ok"
+    except OSError:
+        proc.kill()
+        proc.wait()
+        return None, "read_error"
+
+
+def _read_profile_from_ref(root: Path, ref: str, rel_path: str) -> tuple[str | None, str]:
+    meta_proc = run_git_bytes(root, "ls-tree", "-z", "-l", ref, "--", rel_path)
+    if meta_proc.returncode != 0:
+        return None, "read_error"
+    entries = [e for e in meta_proc.stdout.split(b"\x00") if e]
+    if not entries:
+        return None, "missing"
+    for entry in entries:
+        if b"\t" not in entry:
+            continue
+        header_b, path_b = entry.split(b"\t", 1)
+        if path_b.decode("utf-8", errors="replace") != rel_path:
+            continue
+        parts = header_b.decode("ascii", errors="replace").split()
+        if len(parts) < 4:
+            return None, "read_error"
+        mode, obj_type, oid, size_str = parts[0], parts[1], parts[2], parts[3]
+        if mode == "120000" or obj_type != "blob":
+            return None, "missing"
+        try:
+            size = int(size_str)
+        except ValueError:
+            return None, "read_error"
+        if size > MAX_PROFILE_BYTES:
+            return None, "oversized"
+        return _read_bounded_git_blob(root, oid, MAX_PROFILE_BYTES)
+    return None, "missing"
 
 
 def _read_profile_from_worktree(path: Path) -> tuple[str | None, str]:
