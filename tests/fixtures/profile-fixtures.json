@@ -1,0 +1,279 @@
+{
+  "fixtures_version": 1,
+  "spec_ref": "spec/otto-dev-profile.md",
+  "parse_cases": [
+    {
+      "id": "bom_crlf_and_bilingual_aliases",
+      "source": "AGENTS.md",
+      "text": "\ufeff## 开发约定（otto-dev）\r\n- **快测**：`pytest tests/{target} -q`\r\n- `full-test`: `pytest -q`\r\n- 合并门禁: `pnpm lint && pnpm test`\r\n- 高风险目录：`src/auth/**`, `src/storage/**`\r\n- 禁改: vendor/、.github/**\r\n- 重构建触发：`packages/protocol/**`\r\n- 形式化触发：`src/protocol/**`\r\n- 文件上限：120\r\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "quick_test": ["pytest tests/{target} -q"],
+        "full_test": ["pytest -q"],
+        "merge_gate": ["pnpm lint && pnpm test"],
+        "high_risk": ["src/auth/**", "src/storage/**"],
+        "do_not_edit": ["vendor/", ".github/**"],
+        "heavy_build": ["packages/protocol/**"],
+        "formal_watch": ["src/protocol/**"],
+        "file_limit": ["120"]
+      },
+      "expected_diagnostic_prefixes": [],
+      "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "ignore_fences_including_nested_four_backticks",
+      "source": "AGENTS.md",
+      "text": "# Guide\n\n````markdown\n```markdown\n## Fake (otto-dev)\n- do-not-edit: `src/**`\n```\n````\n\n~~~markdown\n## Fake2 (dev-profile)\n- high-risk: `docs/**`\n~~~\n\n## Runtime (oil-dev)\n- quick-test: `go test ./...`\n- high-risk: `internal/ledger/**`\n",
+      "expected_profile": {
+        "source": "AGENTS.md:15",
+        "quick_test": ["go test ./..."],
+        "high_risk": ["internal/ledger/**"]
+      },
+      "expected_diagnostic_prefixes": [],
+      "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "empty_section_and_stops_at_sibling_heading",
+      "source": "AGENTS.md",
+      "text": "# Repo\n## otto-dev\n\n## Next Section\n- quick-test: `should not parse`\n",
+      "expected_profile": {
+        "source": "AGENTS.md:2"
+      },
+      "expected_diagnostic_prefixes": ["empty_profile_section:AGENTS.md:2"],
+      "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "duplicate_section_first_wins_and_unknown_key_diagnostic",
+      "source": "CLAUDE.md",
+      "text": "## otto-dev\n- quick-test: `cargo test`\n- Owner: `@team-core`\n\n## Notes\ntext\n\n## dev-profile\n- quick-test: `echo second`\n",
+      "expected_profile": {
+        "source": "CLAUDE.md:1",
+        "quick_test": ["cargo test"]
+      },
+      "expected_diagnostic_prefixes": [
+        "unknown_profile_key:Owner",
+        "duplicate_profile_section:CLAUDE.md:8"
+      ],
+      "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "empty_do_not_edit_bullet_flagged_undecidable",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit:\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1"
+      },
+      "expected_diagnostic_prefixes": ["invalid_do_not_edit:empty_pattern"],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "", "reason": "empty_pattern"}
+      ]
+    },
+    {
+      "id": "consecutive_leading_trailing_separators_keep_valid_and_flag_empty",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: ,vendor/**,,locked/**,\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "do_not_edit": ["vendor/**", "locked/**"]
+      },
+      "expected_diagnostic_prefixes": ["invalid_do_not_edit:empty_pattern"],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "", "reason": "empty_pattern"},
+        {"pattern": "", "reason": "empty_pattern"},
+        {"pattern": "", "reason": "empty_pattern"}
+      ]
+    },
+    {
+      "id": "empty_and_whitespace_backticks_preserve_following_valid_globs",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: `vendor/**`, ``, `locked/**`, `  `\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "do_not_edit": ["vendor/**", "locked/**"]
+      },
+      "expected_diagnostic_prefixes": ["invalid_do_not_edit:empty_pattern"],
+      "expected_invalid_do_not_edit": [
+        {"pattern": "", "reason": "empty_pattern"},
+        {"pattern": "", "reason": "empty_pattern"}
+      ]
+    },
+    {
+      "id": "mixed_comma_inside_backticks_preserved",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- do-not-edit: `src/[a,b].py`, `vendor/**`\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1",
+        "do_not_edit": ["src/[a,b].py", "vendor/**"]
+      },
+      "expected_diagnostic_prefixes": [],
+      "expected_invalid_do_not_edit": []
+    },
+    {
+      "id": "empty_command_and_file_limit_yields_empty_section_and_diagnostics",
+      "source": "AGENTS.md",
+      "text": "## otto-dev\n- quick-test:\n- file-limit:\n",
+      "expected_profile": {
+        "source": "AGENTS.md:1"
+      },
+      "expected_diagnostic_prefixes": [
+        "empty_profile_value:quick_test",
+        "invalid_file_limit:",
+        "empty_profile_section:AGENTS.md:1"
+      ],
+      "expected_invalid_do_not_edit": []
+    }
+  ],
+  "file_limit_cases": [
+    {"id": "valid_int", "values": ["250"], "expected_limits": [250, 250], "expect_invalid": false},
+    {"id": "valid_with_unit_zh", "values": ["600 行"], "expected_limits": [600, 600], "expect_invalid": false},
+    {"id": "valid_with_unit_en", "values": ["750 lines"], "expected_limits": [750, 750], "expect_invalid": false},
+    {"id": "negative_rejected", "values": ["-50"], "expected_limits": [500, 400], "expect_invalid": true},
+    {"id": "too_small_rejected", "values": ["10"], "expected_limits": [500, 400], "expect_invalid": true},
+    {"id": "too_large_rejected", "values": ["100001"], "expected_limits": [500, 400], "expect_invalid": true},
+    {"id": "non_numeric_rejected", "values": ["huge"], "expected_limits": [500, 400], "expect_invalid": true},
+    {"id": "blank_limit_rejected", "values": [""], "expected_limits": [500, 400], "expect_invalid": true},
+    {"id": "five_thousand_digit_limit_rejected_safely", "values": ["999999999999999999999999999999"], "expected_limits": [500, 400], "expect_invalid": true}
+  ],
+  "glob_cases": [
+    {
+      "id": "dot_github_preserved",
+      "pattern": ".github/**",
+      "path": ".github/workflows/ci.yml",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "dot_github_must_not_match_plain_github",
+      "pattern": ".github/**",
+      "path": "github/workflows/ci.yml",
+      "expect_block": false,
+      "expect_warn": false
+    },
+    {
+      "id": "leading_dotslash_preserved_on_dotdir",
+      "pattern": "./.agents/**",
+      "path": "./.agents/skills/verify-1/SKILL.md",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "zero_depth_double_star_dir_hit",
+      "pattern": "src/**/generated/**",
+      "path": "src/generated/client.ts",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "nested_double_star_dir_hit",
+      "pattern": "src/**/generated/**",
+      "path": "src/api/v2/generated/client.ts",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "root_level_double_star_prefix_hit",
+      "pattern": "**/*.tla",
+      "path": "Queue.tla",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "trailing_slash_directory_hit_and_sibling_miss",
+      "pattern": "vendor/",
+      "path": "vendor/sub/pkg.py",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "trailing_slash_must_not_match_prefix_sibling",
+      "pattern": "vendor/",
+      "path": "vendor_extra/pkg.py",
+      "expect_block": false,
+      "expect_warn": false
+    },
+    {
+      "id": "case_policy_divergence_block_vs_warn",
+      "pattern": "vendor/**",
+      "path": "Vendor/Lib.py",
+      "expect_block": true,
+      "expect_warn": false
+    },
+    {
+      "id": "case_policy_nested_path_block_vs_warn",
+      "pattern": "src/auth/**",
+      "path": "SRC/Auth/Token.py",
+      "expect_block": true,
+      "expect_warn": false
+    },
+    {
+      "id": "double_dot_inside_segment_is_valid_filename",
+      "pattern": "src/foo..bar/**",
+      "path": "src/foo..bar/item.py",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "backslash_normalized_glob",
+      "pattern": "vendor\\**",
+      "path": "vendor/sub/lib.py",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "many_double_star_chains_zero_depth_match",
+      "pattern": "a/**/b/**/c/**/d/**/e/**/f/**",
+      "path": "a/b/c/d/e/f/x.py",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "many_double_star_chains_mixed_depth_match",
+      "pattern": "a/**/b/**/c/**/d/**/e/**/f/**",
+      "path": "a/b/mid1/c/d/mid2/e/f/x.py",
+      "expect_block": true,
+      "expect_warn": true
+    },
+    {
+      "id": "many_double_star_chains_non_match",
+      "pattern": "a/**/b/**/c/**/d/**/e/**/f/**",
+      "path": "a/b/c/d/e/g/x.py",
+      "expect_block": false,
+      "expect_warn": false
+    }
+  ],
+  "invalid_do_not_edit_cases": [
+    {"id": "empty_string", "pattern": "", "expected_reason": "empty_pattern"},
+    {"id": "whitespace_only", "pattern": "   ", "expected_reason": "empty_pattern"},
+    {"id": "dot_slash_only", "pattern": "./", "expected_reason": "empty_pattern"},
+    {"id": "negation_prefix", "pattern": "!vendor/ok.py", "expected_reason": "negated_pattern_unsupported"},
+    {"id": "posix_abs", "pattern": "/etc/passwd", "expected_reason": "absolute_path"},
+    {"id": "unc_or_root_backslash", "pattern": "\\Windows\\System32\\**", "expected_reason": "absolute_path"},
+    {"id": "windows_drive_colon", "pattern": "C:\\secret\\**", "expected_reason": "absolute_path"},
+    {"id": "home_tilde", "pattern": "~/.ssh/**", "expected_reason": "absolute_path"},
+    {"id": "parent_traversal_start", "pattern": "../secret/**", "expected_reason": "parent_traversal"},
+    {"id": "parent_traversal_middle", "pattern": "src/../../etc/**", "expected_reason": "parent_traversal"},
+    {"id": "unclosed_bracket", "pattern": "src/[abc", "expected_reason": "unclosed_bracket"},
+    {"id": "valid_character_class_accepted", "pattern": "src/[ab].py", "expected_reason": null},
+    {"id": "valid_segment_double_dot_accepted", "pattern": "src/foo..bar/**", "expected_reason": null}
+  ],
+  "merge_cases": [
+    {
+      "id": "agents_and_claude_union_globs_and_detect_command_conflict",
+      "agents_md": "## otto-dev\n- quick-test: `pytest -q`\n- do-not-edit: `vendor/**`\n",
+      "claude_md": "## otto-dev\n- quick-test: `npm test`\n- do-not-edit: `generated/**`\n- high-risk: `src/auth/**`\n",
+      "expected_do_not_edit": ["vendor/**", "generated/**"],
+      "expected_high_risk": ["src/auth/**"],
+      "expected_quick_test": ["pytest -q"],
+      "expected_conflicts": ["profile_conflict:quick_test(AGENTS.md!=CLAUDE.md)"]
+    },
+    {
+      "id": "empty_agents_does_not_shadow_claude",
+      "agents_md": "## otto-dev\n\n## Other\ntext\n",
+      "claude_md": "## otto-dev\n- do-not-edit: `.github/**`\n",
+      "expected_do_not_edit": [".github/**"],
+      "expected_high_risk": [],
+      "expected_quick_test": [],
+      "expected_conflicts": []
+    }
+  ]
+}

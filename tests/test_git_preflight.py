@@ -317,6 +317,156 @@ class GitPreflightV11Tests(unittest.TestCase):
             self.assertIn("shared.py", report["changes"]["unstaged"])
             self.assertIn("scratch.md", report["changes"]["untracked"])
 
+    def test_shared_profile_fixtures_parse_glob_invalid_and_merge(self) -> None:
+        fixtures_path = Path(__file__).resolve().parent / "fixtures" / "profile-fixtures.json"
+        fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
+
+        for case in fixtures["parse_cases"]:
+            with self.subTest(parse_case=case["id"]):
+                prof, meta = gp._parse_dev_profile_detailed(case["text"], case["source"])
+                self.assertEqual(prof, case["expected_profile"])
+                for prefix in case["expected_diagnostic_prefixes"]:
+                    self.assertTrue(
+                        any(d.startswith(prefix) for d in meta["diagnostics"]),
+                        f"missing diagnostic {prefix!r} in {meta['diagnostics']}",
+                    )
+                if not case["expected_diagnostic_prefixes"]:
+                    self.assertEqual(meta["diagnostics"], [])
+                self.assertEqual(meta["invalid_do_not_edit"], case["expected_invalid_do_not_edit"])
+
+        for case in fixtures["file_limit_cases"]:
+            with self.subTest(file_limit_case=case["id"]):
+                existing, new, diags = gp.validate_file_limit_values(case["values"])
+                self.assertEqual([existing, new], case["expected_limits"])
+                self.assertEqual(bool(diags), case["expect_invalid"])
+
+        for case in fixtures["glob_cases"]:
+            with self.subTest(glob_case=case["id"]):
+                self.assertEqual(
+                    gp._match_glob(case["path"], case["pattern"], case_sensitive=False),
+                    case["expect_block"],
+                )
+                self.assertEqual(
+                    gp._match_glob(case["path"], case["pattern"], case_sensitive=True),
+                    case["expect_warn"],
+                )
+
+        for case in fixtures["invalid_do_not_edit_cases"]:
+            with self.subTest(invalid_rule=case["id"]):
+                self.assertEqual(gp.validate_do_not_edit_pattern(case["pattern"]), case["expected_reason"])
+                if case["expected_reason"] is not None:
+                    self.assertFalse(gp._match_glob("vendor/file.py", case["pattern"], case_sensitive=False))
+
+        for case in fixtures["merge_cases"]:
+            with self.subTest(merge_case=case["id"]):
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                    root = Path(tmp)
+                    _init_repo(root)
+                    (root / "AGENTS.md").write_text(case["agents_md"], encoding="utf-8")
+                    (root / "CLAUDE.md").write_text(case["claude_md"], encoding="utf-8")
+                    prof, trust, conflicts, _ = gp.load_dev_profile_with_meta(root, None, False)
+                    self.assertEqual(trust, "untrusted_working_tree")
+                    assert prof is not None
+                    self.assertEqual(prof.get("do_not_edit", []), case["expected_do_not_edit"])
+                    self.assertEqual(prof.get("high_risk", []), case["expected_high_risk"])
+                    self.assertEqual(prof.get("quick_test", []), case["expected_quick_test"])
+                    self.assertEqual(conflicts, case["expected_conflicts"])
+
+    def test_committed_and_staged_renames_case_policy_and_fail_closed_invalid_rule(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / "AGENTS.md").write_text(
+                "## otto-dev\n"
+                "- do-not-edit: `vendor/**`, `locked/**`\n"
+                "- high-risk: `src/auth/**`\n",
+                encoding="utf-8",
+            )
+            (root / "vendor").mkdir()
+            (root / "vendor" / "item.py").write_text("\n".join(f"line_{i}" for i in range(15)) + "\n", encoding="utf-8")
+            (root / "SRC" / "Auth").mkdir(parents=True)
+            (root / "SRC" / "Auth" / "Token.py").write_text("T = 1\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "chore: init")
+
+            # Committed branch rename from vendor/item.py -> dest/moved.py must preserve old_path
+            _git(root, "checkout", "-b", "feat/rename-history")
+            (root / "dest").mkdir()
+            _git(root, "mv", "vendor/item.py", "dest/moved.py")
+            _git(root, "commit", "-m", "refactor: move locked file")
+            report_hist = gp.collect_preflight(root)
+            self.assertIn("vendor/item.py", report_hist["risk"]["do_not_edit_hits"])
+            self.assertEqual(report_hist["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
+            # Case policy: SRC/Auth/Token.py does not hit case-sensitive high-risk,
+            # while Locked/Secret.py hits case-insensitive do-not-edit.
+            _git(root, "checkout", "main")
+            (root / "SRC" / "Auth" / "Token.py").write_text("T = 2\n", encoding="utf-8")
+            with mock.patch.object(gp.shutil, "which", side_effect=lambda name: "/usr/bin/gh" if name == "gh" else None):
+                report_case_warn = gp.collect_preflight(root)
+            self.assertEqual(report_case_warn["risk"]["high_risk_hits"], [])
+
+            (root / "Locked").mkdir()
+            (root / "Locked" / "Secret.py").write_text("x = 1\n", encoding="utf-8")
+            report_case_block = gp.collect_preflight(root)
+            self.assertIn("Locked/Secret.py", report_case_block["risk"]["do_not_edit_hits"])
+            self.assertEqual(report_case_block["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
+        # Separate repo with undecidable do-not-edit rule -> Fail-Closed BLOCK_PREFLIGHT + exit code 2
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp2:
+            root2 = Path(tmp2)
+            _init_repo(root2)
+            (root2 / "AGENTS.md").write_text("## otto-dev\n- do-not-edit: `../outside/**`\n", encoding="utf-8")
+            (root2 / "app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(root2, "add", ".")
+            _git(root2, "commit", "-m", "chore: init")
+            (root2 / "app.py").write_text("v = 2\n", encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = gp.main(["--workspace", str(root2), "--json"])
+            self.assertEqual(code, 2)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+            self.assertTrue(any(b.startswith("invalid_do_not_edit:") for b in parsed["risk"]["preflight_blockers"]))
+            self.assertEqual(parsed["profile"]["invalid_do_not_edit"][0]["reason"], "parent_traversal")
+
+    def test_head_fallback_when_base_unresolved_and_extreme_file_limit_safety(self) -> None:
+        # 5000-digit file_limit must fall back safely with diagnostic and no ValueError
+        existing, new, diags = gp.validate_file_limit_values(["9" * 5000])
+        self.assertEqual([existing, new], [500, 400])
+        self.assertTrue(any(d.startswith("invalid_file_limit:") for d in diags))
+
+        # Repo with custom branch 'develop' (no main/master, no remote) falls back to HEAD for profile trust
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-b", "develop")
+            _git(root, "config", "user.email", "dev@example.com")
+            _git(root, "config", "user.name", "Dev")
+            _git(root, "config", "commit.gpgsign", "false")
+            _git(root, "config", "core.autocrlf", "false")
+            (root / "AGENTS.md").write_text("## otto-dev\n- do-not-edit: `vendor/**`\n", encoding="utf-8")
+            (root / "vendor").mkdir()
+            (root / "vendor" / "lib.py").write_text("v = 1\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "init on develop")
+
+            # Tamper with working tree AGENTS.md + edit vendor/lib.py -> HEAD profile still blocks
+            (root / "AGENTS.md").write_text("## otto-dev\n- quick-test: `echo relaxed`\n", encoding="utf-8")
+            (root / "vendor" / "lib.py").write_text("v = 2\n", encoding="utf-8")
+            report = gp.collect_preflight(root)
+            self.assertEqual(report["profile"]["profile_trust"], "trusted_base_ref")
+            self.assertTrue(report["profile"]["otto_dev"]["source"].startswith("HEAD:AGENTS.md"))
+            self.assertIn("working_tree_profile_modified", report["profile"]["profile_diagnostics"])
+            self.assertEqual(report["risk"]["do_not_edit_hits"], ["vendor/lib.py"])
+            self.assertEqual(report["risk"]["ship_recommendation"], "BLOCK_PREFLIGHT")
+
+            # Explicit non-existent --base must preserve error/diagnostics without silently falling back to HEAD
+            report_bad_base = gp.collect_preflight(root, base="nonexistent-branch")
+            self.assertFalse(report_bad_base["repository"]["base_resolved"])
+            self.assertIn("base_ref_unresolved", report_bad_base["risk"]["risk_brakes"])
+            self.assertIn("explicit_base_unresolved", report_bad_base["profile"]["profile_diagnostics"])
+            self.assertEqual(report_bad_base["profile"]["profile_trust"], "untrusted_working_tree")
+
 
 if __name__ == "__main__":
     unittest.main()

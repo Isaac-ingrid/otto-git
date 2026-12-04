@@ -55,7 +55,7 @@ python scripts/git_preflight.py --workspace .
 
 ### 3. Optional Single-Source `otto-dev` Rules
 
-`otto-git` reads the same `otto-dev` section in `AGENTS.md` or `CLAUDE.md` as [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review), loaded from the trusted base ref when available:
+`otto-git` shares the same `otto-dev` Profile v1 rules in `AGENTS.md` or `CLAUDE.md` as [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review)—loaded from the trusted base ref (falling back to `HEAD` when no explicit `--base` is set), with case-insensitive `do-not-edit` blocking and fail-closed rejection of invalid patterns:
 
 ```markdown
 ## otto-dev
@@ -91,7 +91,7 @@ python scripts/git_preflight.py --workspace .
 
 #### Conditions That Stop `Ship` at the PR
 
-- **Preflight blockers (exit `2`, stops all modes):** secrets or sensitive files in the index or push history, `do_not_edit`, conflicts/in-progress ops, or `scan_incomplete`.
+- **Preflight blockers (exit `2`, stops all modes):** secrets or sensitive files in the index or push history, `do_not_edit`, undecidable `invalid_do_not_edit` rules, conflicts/in-progress ops, or `scan_incomplete`.
 - **Policy / CI / Submodule changes:** edits to `AGENTS.md`, `CLAUDE.md`, `.github/workflows/**`, `.gitlab-ci.yml`, `.gitattributes`, `.gitmodules`, or submodule gitlinks (`160000`).
 - **Risk &amp; scale:** hits `high_risk` or `formal_watch`/verification assets, `>12` files, `>400` added+deleted lines (excluding lockfiles), oversized blobs, junk artifacts, or verified EOL mismatches.
 - **Self-heal circuit breaker:** conflict or CI repairs exceed `30` total added+deleted production lines, change public contracts, repeat the same failure fingerprint, or exceed 2 push rounds.
@@ -220,7 +220,7 @@ python scripts/wait_and_merge.py 42 --repo github.com/org/repo --expected-base m
 
 - **Clear tool boundaries:** Deep diff audits belong to [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review), concurrency proofs belong to [`otto-formal-verify`](https://github.com/Isaac-ingrid/otto-formal-verify), and prose editing belongs to [`otto-humanize`](https://github.com/Isaac-ingrid/otto-humanize).
 - **Local-only credentials:** Scripts collect no API keys, send no telemetry, strip credentials from remote URLs, and rely strictly on your local Git, `gh`, `glab`, or optional `vercel` CLI session.
-- **Verified locally (Windows, Python 3.10+):** `15` unit and real-Git tests pass, covering pre-staged/mixed-hunk checks, staged &amp; transient-history secret/blob scans, trusted base policy, dotfile globs, CJK conflicts, worktrees, identity locks, zero-write `--dry-run`, reruns, Merge Queue, shared deadlines, and SHA-verified Vercel diagnostics.
+- **Verified locally (Windows, Python 3.10+):** `18` unit and real-Git tests pass, covering shared `otto-dev` profile fixtures, invalid `do-not-edit` fail-closed blocks, rename `old_path` checks, index &amp; push-history scans, identity locks, zero-write `--dry-run`, reruns, Merge Queue, shared deadlines, and SHA-verified Vercel diagnostics.
 - **Platform &amp; live-API boundary:** macOS and Linux use POSIX-safe stdlib paths; live GitHub/GHES/GitLab merges and Merge Queue behavior depend on your active CLI login and branch protection rules.
 
 ## Directory Layout
@@ -247,6 +247,8 @@ otto-git/
 │   ├── git_preflight.py
 │   └── wait_and_merge.py
 └── tests/
+    ├── fixtures/
+    │   └── profile-fixtures.json
     ├── test_git_preflight.py
     └── test_wait_and_merge.py
 ```

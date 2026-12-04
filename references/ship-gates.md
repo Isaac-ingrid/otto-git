@@ -4,11 +4,15 @@ This reference governs `Ship` mode and `scripts/wait_and_merge.py`.
 
 ## 1. Trusted Policy Loading & Brake Separation
 
-- `git_preflight.py` loads `AGENTS.md` / `CLAUDE.md` `otto-dev` sections from the **trusted `<base_ref>`** first (`profile_trust: "trusted_base_ref"`).
-- If both `AGENTS.md` and `CLAUDE.md` define `otto-dev`, glob lists (`high_risk`, `do_not_edit`, `formal_watch`) are unioned fail-closed and command conflicts are reported in `profile.profile_conflicts`.
+- `git_preflight.py` implements the shared `otto-dev` Profile v1 contract (validated against `tests/fixtures/profile-fixtures.json`):
+  - Loads `AGENTS.md` / `CLAUDE.md` from the **trusted `<base_ref>`** first (`profile_trust: "trusted_base_ref"`), falling back to `HEAD` when no explicit `--base` was given and default branch resolution fails; an explicit nonexistent `--base` emits `explicit_base_unresolved` without silently swapping refs.
+  - Emits `working_tree_profile_modified` when uncommitted changes touch `AGENTS.md` / `CLAUDE.md` while a trusted baseline profile is active.
+  - If both `AGENTS.md` and `CLAUDE.md` define `otto-dev`, glob lists (`high_risk`, `do_not_edit`, `formal_watch`) are unioned fail-closed and command conflicts are reported in `profile.profile_conflicts`.
+  - Matches `do-not-edit` **case-insensitively** and `high-risk` / `formal-watch` **case-sensitively** using bounded-time slash-segment DP, checking both `path` and `old_path` on staged and committed renames (`git log --no-renames`).
+  - Undecidable `do-not-edit` rules (empty, `!` negation, absolute/drive/`~`, `..` traversal, unclosed `[`) emit `invalid_do_not_edit:<count>` in `preflight_blockers` and fail closed with exit code `2`.
 - If a repo has no base policy yet (`profile_trust: "untrusted_working_tree"`), the agent must ask the user to confirm policy and validation commands before trusting them.
 - `git_preflight.py` separates:
-  - **`preflight_blockers`** (exit code `2`): secrets/sensitive files in index or push history, `do_not_edit`, conflicts/in-progress ops, or `scan_incomplete` — hard stop in ALL modes.
+  - **`preflight_blockers`** (exit code `2`): secrets/sensitive files in index or push history, `do_not_edit`, `invalid_do_not_edit`, conflicts/in-progress ops, or `scan_incomplete` — hard stop in ALL modes.
   - **`risk_brakes`**: code, policy, or architectural risk — stops `Ship` at the PR and recommends `otto-code-review`.
   - **`capability_limits`**: non-GitHub platform or missing `gh` CLI — stops `Ship` at PR/MR (or `PUSHED_AWAITING_PR`) because automated verified merge is unavailable, not because the diff is risky.
 

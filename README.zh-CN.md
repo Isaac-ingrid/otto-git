@@ -55,7 +55,7 @@ python scripts/git_preflight.py --workspace .
 
 ### 3. 可选：复用 `AGENTS.md` 中的 `otto-dev` 配置
 
-`otto-git` 与 [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review) 共用 `AGENTS.md` / `CLAUDE.md` 里的同一段配置（有基线时优先从可信 `<base_ref>` 读取）：
+`otto-git` 与 [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review) 共用同一套 `otto-dev` Profile v1 规则（优先从可信 `<base_ref>` 读取，未指定 `--base` 且无默认主分支时回退到 `HEAD`；`do-not-edit` 不区分大小写，遇到无法判定的非法规则直接阻断）：
 
 ```markdown
 ## otto-dev
@@ -91,7 +91,7 @@ python scripts/git_preflight.py --workspace .
 
 #### 触发 `Ship` 自动停在 PR 的条件
 
-- **预检阻断（退出码 `2`，全模式拦截）**：index 或待推历史命中密钥/敏感文件、`do_not_edit`、未解冲突、进行中的 Git 操作或 `scan_incomplete`。
+- **预检阻断（退出码 `2`，全模式拦截）**：index 或待推历史命中密钥/敏感文件、`do_not_edit`、非法 `invalid_do_not_edit` 规则、未解冲突、进行中的 Git 操作或 `scan_incomplete`。
 - **策略 / CI / 子模块改动**：触及 `AGENTS.md`、`CLAUDE.md`、`.github/workflows/**`、`.gitlab-ci.yml`、`.gitattributes`、`.gitmodules` 或子模块 gitlink（`160000`）。
 - **风险与改动规模**：命中高风险目录或验证资产、`>12` 文件、`>400` 增删总行（排除锁文件）、超大 blob、垃圾产物或实测 EOL 不一致。
 - **跨轮自愈熔断**：解冲突或修 CI 对生产代码增删超过 `30` 行、涉及对外契约、同一失败指纹重复出现或超过 2 轮推送。
@@ -220,7 +220,7 @@ python scripts/wait_and_merge.py 42 --repo github.com/org/repo --expected-base m
 
 - **职责分工**：深度审查交给 [`otto-code-review`](https://github.com/Isaac-ingrid/otto-code-review)，并发验证交给 [`otto-formal-verify`](https://github.com/Isaac-ingrid/otto-formal-verify)，文稿润色交给 [`otto-humanize`](https://github.com/Isaac-ingrid/otto-humanize)。
 - **本地凭据边界**：脚本不收集任何 API Key，也没有遥测，会自动脱敏远端 URL 里的凭据；所有认证都交给本机已登录的 Git、`gh`、`glab` 或可选 `vercel` CLI。
-- **已验证范围（Windows · Python 3.10+）**：`15` 组单测与真实 Git 仓测试全过，覆盖预暂存/混改探测、index 与待推历史扫描、可信基线防篡改、dotfile glob、中文冲突、Worktree、身份锁头、零写 `--dry-run`、rerun、Merge Queue、全局超时与 SHA 核验 Vercel 诊断。
+- **已验证范围（Windows · Python 3.10+）**：`18` 组单测与真仓测试全过，覆盖共享 `otto-dev` 规则夹具、非法 `do-not-edit` 阻断、历史重命名、index 与待推历史扫描、身份锁头、零写 `--dry-run`、rerun、Merge Queue、全局超时与 Vercel 诊断。
 - **未验证与平台边界**：macOS 和 Linux 走的是 POSIX 兼容标准库路径；真实线上 GitHub / GHES / GitLab 的合并与 Merge Queue 行为，仍取决于目标仓库的 CLI 登录状态和分支保护设置。
 
 ## 目录结构
@@ -247,6 +247,8 @@ otto-git/
 │   ├── git_preflight.py
 │   └── wait_and_merge.py
 └── tests/
+    ├── fixtures/
+    │   └── profile-fixtures.json
     ├── test_git_preflight.py
     └── test_wait_and_merge.py
 ```
