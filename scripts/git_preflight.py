@@ -838,13 +838,15 @@ def parse_porcelain_z_bytes(raw: bytes) -> dict[str, list[str]]:
 
 def resolve_base_ref(root: Path, remote: str, explicit_base: str | None) -> tuple[str, str, bool]:
     """Return (short_base_name, resolved_ref, base_resolved). Never silently guesses current branch."""
-    if explicit_base:
+    if explicit_base is not None:
+        if not explicit_base.strip() or explicit_base.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in explicit_base):
+            return explicit_base, "", False
         for ref_check, ref_name in (
             (f"refs/remotes/{remote}/{explicit_base}", f"{remote}/{explicit_base}"),
             (f"refs/heads/{explicit_base}", explicit_base),
             (explicit_base, explicit_base),
         ):
-            if run_git(root, "rev-parse", "--verify", "--quiet", ref_check).returncode == 0:
+            if run_git(root, "rev-parse", "--verify", "--quiet", f"{ref_check}^{{commit}}").returncode == 0:
                 return explicit_base, ref_name, True
         return explicit_base, "", False
 
@@ -1210,6 +1212,21 @@ def collect_preflight(
             "status": "ERROR",
             "workspace": str(target),
             "detail": "workspace path does not exist",
+        }
+
+    if not remote or remote.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in remote):
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "status": "ERROR",
+            "workspace": str(target),
+            "detail": f"invalid remote name: {remote!r}",
+        }
+    if base is not None and (not base.strip() or base.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in base)):
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "status": "ERROR",
+            "workspace": str(target),
+            "detail": f"invalid base ref (must not start with '-'): {base!r}",
         }
 
     top = run_git(target, "rev-parse", "--show-toplevel")

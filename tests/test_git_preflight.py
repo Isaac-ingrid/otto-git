@@ -467,6 +467,13 @@ class GitPreflightV11Tests(unittest.TestCase):
             self.assertIn("explicit_base_unresolved", report_bad_base["profile"]["profile_diagnostics"])
             self.assertEqual(report_bad_base["profile"]["profile_trust"], "untrusted_working_tree")
 
+            # Option-like --base and --remote must be rejected immediately with status=ERROR
+            opt_base = gp.collect_preflight(root, base="--output=evil..txt")
+            self.assertEqual(opt_base["status"], "ERROR")
+            opt_remote = gp.collect_preflight(root, remote="--upload-pack=evil")
+            self.assertEqual(opt_remote["status"], "ERROR")
+            self.assertFalse((root / "evil..txt").exists())
+
     def test_unclosed_backtick_and_oversized_trusted_profile_fail_closed(self) -> None:
         # 1. Unclosed backtick on do-not-edit must hard-block Fail-Closed while keeping prior valid rules
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
